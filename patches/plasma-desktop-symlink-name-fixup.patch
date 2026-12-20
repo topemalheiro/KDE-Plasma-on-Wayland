@@ -1,11 +1,11 @@
 --- a/containments/desktop/plugins/folder/foldermodel.cpp
 +++ b/containments/desktop/plugins/folder/foldermodel.cpp
-@@ -20,6 +20,7 @@
+@@ -21,6 +21,7 @@
  #include <QCollator>
  #include <QDir>
+ #include <QDrag>
  #include <QFileInfo>
 +#include <QRegularExpression>
- #include <QDrag>
  #include <QImage>
  #include <QItemSelectionModel>
 @@ -417,8 +418,51 @@

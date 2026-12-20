@@ -11,5 +11,6 @@
         "License": "MIT",
         "Name": "Virtual Desktop Shortcuts",
         "Version": "1.0"
-    }
+    },
+    "X-Plasma-API": "javascript"
 }

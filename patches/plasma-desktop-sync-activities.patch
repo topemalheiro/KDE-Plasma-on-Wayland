@@ -1,0 +1,317 @@
+--- a/containments/desktop/plugins/folder/screenmapper.h	2026-12-20 11:14:08.177332285 +0000
++++ b/containments/desktop/plugins/folder/screenmapper.h	2026-12-20 14:25:52.217524126 +0000
+@@ -51,8 +51,9 @@
+ 
+     int screenForItem(const QUrl &url, const QString &activity) const;
+     void maybeMoveToDisabledScreens(const QUrl &url, const QString &activity);
+-    void addMapping(const QUrl &url, int screen, const QString &activity, MappingSignalBehavior behavior = ImmediateSignal);
+-    void removeFromMap(const QUrl &url, const QString &activity);
++    void addMapping(const QUrl &url, int screen, const QString &activity, MappingSignalBehavior behavior = ImmediateSignal, bool syncAllActivities = true);
++    void removeFromMap(const QUrl &url, const QString &activity, bool syncAllActivities = true);
++    bool isCurrentActivity(const QString &activity) const;
+     void setCorona(Plasma::Corona *corona);
+ 
+     void addScreen(int screenId, const QString &activity, const QUrl &screenUrl);
+@@ -99,6 +100,8 @@
+     void seedKnownActivities();
+     QString findBaseActivityId() const;
+     void ensureActivityCloned(const QString &activity);
++    QSet<QString> allActivityIds() const;
++    void syncAllExistingActivitiesFromBase();
+ 
+     ScreenMapper(QObject *parent = nullptr);
+ 
+--- a/containments/desktop/plugins/folder/screenmapper.cpp	2026-12-20 11:14:08.177664151 +0000
++++ b/containments/desktop/plugins/folder/screenmapper.cpp	2026-12-20 14:25:52.217671985 +0000
+@@ -134,7 +134,7 @@
+     saveDisabledScreensMap();
+ 
+     for (const auto &url : urlsToRemoveFromMapping)
+-        removeFromMap(url, activity);
++        removeFromMap(url, activity, /*syncAllActivities=*/false);
+ 
+     m_availableScreens.removeAll(pair);
+ 
+@@ -169,7 +169,7 @@
+             // add the items to the new screen, if they are on a disabled screen and their
+             // location is below the new screen's path
+             if (itemIt->url().startsWith(screenPathWithScheme)) {
+-                addMapping(*itemIt, screenId, activity, DelayedSignal);
++                addMapping(*itemIt, screenId, activity, DelayedSignal, /*syncAllActivities=*/false);
+                 itemIt = items.erase(itemIt);
+                 continue;
+             }
+@@ -208,7 +208,75 @@
+     }
+ }
+ 
+-void ScreenMapper::addMapping(const QUrl &url, int screen, const QString &activity, MappingSignalBehavior behavior)
++QSet<QString> ScreenMapper::allActivityIds() const
++{
++    static const QString nullUuid = QStringLiteral("00000000-0000-0000-0000-000000000000");
++    QSet<QString> ids;
++    for (const QString &id : m_knownActivities) {
++        if (!id.isEmpty() && id != nullUuid) {
++            ids.insert(id);
++        }
++    }
++    if (m_activityConsumer && m_activityConsumer->serviceStatus() == KActivities::Consumer::Running) {
++        const QStringList existing = m_activityConsumer->activities();
++        for (const QString &id : existing) {
++            if (!id.isEmpty() && id != nullUuid) {
++                ids.insert(id);
++            }
++        }
++    }
++    return ids;
++}
++
++bool ScreenMapper::isCurrentActivity(const QString &activity) const
++{
++    if (activity.isEmpty()) {
++        return false;
++    }
++    if (!m_activityConsumer || m_activityConsumer->serviceStatus() != KActivities::Consumer::Running) {
++        return true;
++    }
++    return m_activityConsumer->currentActivity() == activity;
++}
++
++void ScreenMapper::syncAllExistingActivitiesFromBase()
++{
++    const QString baseId = findBaseActivityId();
++    if (baseId.isEmpty()) {
++        return;
++    }
++    const QSet<QString> activities = allActivityIds();
++    if (activities.size() <= 1) {
++        return;
++    }
++
++    QList<std::pair<QUrl, int>> baseEntries;
++    for (auto it = m_screenItemMap.constBegin(); it != m_screenItemMap.constEnd(); ++it) {
++        if (it.key().second == baseId) {
++            baseEntries.append(std::make_pair(it.key().first, it.value()));
++        }
++    }
++
++    bool changed = false;
++    for (const QString &aid : activities) {
++        if (aid == baseId) {
++            continue;
++        }
++        for (const auto &[url, screen] : std::as_const(baseEntries)) {
++            const auto key = std::make_pair(url, aid);
++            if (!m_screenItemMap.contains(key) || m_screenItemMap.value(key) != screen) {
++                m_screenItemMap[key] = screen;
++                changed = true;
++            }
++        }
++    }
++
++    if (changed) {
++        Q_EMIT screenMappingChanged();
++    }
++}
++
++void ScreenMapper::addMapping(const QUrl &url, int screen, const QString &activity, MappingSignalBehavior behavior, bool syncAllActivities)
+ {
+     if (m_screenItemMap.count() > MAX_MAPPING_COUNT) {
+         // Don't spam this
+@@ -227,6 +295,21 @@
+     }
+     m_screenItemMap[std::make_pair(url, activity)] = screen;
+ 
++    if (syncAllActivities && m_activitiesInitialized && !activity.isEmpty()) {
++        const QSet<QString> activities = allActivityIds();
++        for (const QString &aid : activities) {
++            if (aid == activity) {
++                continue;
++            }
++            m_screenItemMap[std::make_pair(url, aid)] = screen;
++            for (auto it = m_itemsOnDisabledScreensMap.begin(); it != m_itemsOnDisabledScreensMap.end(); ++it) {
++                if (it.key().second == aid) {
++                    it.value().remove(url);
++                }
++            }
++        }
++    }
++
+     if (behavior == DelayedSignal) {
+         m_screenMappingChangedTimer->start();
+     } else {
+@@ -234,10 +317,20 @@
+     }
+ }
+ 
+-void ScreenMapper::removeFromMap(const QUrl &url, const QString &activity)
++void ScreenMapper::removeFromMap(const QUrl &url, const QString &activity, bool syncAllActivities)
+ {
+     m_screenItemMap.remove(std::make_pair(url, activity));
+ 
++    if (syncAllActivities && m_activitiesInitialized && !activity.isEmpty()) {
++        const QSet<QString> activities = allActivityIds();
++        for (const QString &aid : activities) {
++            if (aid == activity) {
++                continue;
++            }
++            m_screenItemMap.remove(std::make_pair(url, aid));
++        }
++    }
++
+     m_screenMappingChangedTimer->start();
+ }
+ 
+@@ -366,6 +459,7 @@
+         }
+     }
+     m_activitiesInitialized = true;
++    syncAllExistingActivitiesFromBase();
+ }
+ 
+ QString ScreenMapper::findBaseActivityId() const
+@@ -511,9 +605,7 @@
+     }
+ 
+     for (auto &&[pair, screen] : m_screenItemMap.asKeyValueRange()) {
+-        if (pair.second != activity) {
+-            continue;
+-        }
++        Q_UNUSED(activity)
+         if (screen == screen1) {
+             screen = screen2;
+         } else if (screen == screen2) {
+--- a/containments/desktop/plugins/folder/positioner.h	2026-12-01 07:44:30.000000000 +0000
++++ b/containments/desktop/plugins/folder/positioner.h	2026-12-20 14:25:52.217703518 +0000
+@@ -158,6 +158,7 @@
+     void connectSignals(FolderModel *model);
+     void disconnectSignals(FolderModel *model);
+     bool configurationHasResolution(const QString &resolution) const;
++    void reloadSyncedPositions();
+     QString loadConfigData() const;
+     void loadChangedPositions();
+     QByteArray prepareAndGetChangedPositionsJson();
+@@ -177,6 +178,8 @@
+     QHash<QString, GridPosition> m_positions;
+     bool m_deferApplyPositions;
+     bool m_deferRestoreChangedPositions = false;
++    bool m_applyingSyncedPositions = false;
++    static QList<Positioner *> s_instances;
+     bool m_skipSaveOnListingCompleted = false;
+     QVariantList m_deferMovePositions;
+ 
+--- a/containments/desktop/plugins/folder/positioner.cpp	2026-12-01 07:44:30.000000000 +0000
++++ b/containments/desktop/plugins/folder/positioner.cpp	2026-12-20 14:25:52.217791917 +0000
+@@ -6,6 +6,11 @@
+ 
+ #include "positioner.h"
+ #include "foldermodel.h"
++#include "screenmapper.h"
++#include <KConfigGroup>
++#include <Plasma/Containment>
++#include <Plasma/Corona>
++#include <QScopedValueRollback>
+ 
+ #include <cstdlib>
+ #include <ranges>
+@@ -31,6 +36,8 @@
+ constexpr qsizetype posOffset = 2;
+ }
+ 
++QList<Positioner *> Positioner::s_instances;
++
+ Positioner::Positioner(QObject *parent)
+     : QAbstractItemModel(parent)
+     , m_enabled(false)
+@@ -39,10 +46,22 @@
+     , m_ignoreNextTransaction(false)
+     , m_deferApplyPositions(false)
+ {
++    s_instances.append(this);
+ }
+ 
+ Positioner::~Positioner()
+ {
++    s_instances.removeAll(this);
++}
++
++void Positioner::reloadSyncedPositions()
++{
++    if (m_applyingSyncedPositions || !m_applet || !m_enabled || !screenInUse() || m_resolution.isEmpty()) {
++        return;
++    }
++    QScopedValueRollback<bool> guard(m_applyingSyncedPositions, true);
++    loadChangedPositions();
++    loadAndApplyPositionsConfig();
+ }
+ 
+ bool Positioner::enabled() const
+@@ -1060,6 +1079,9 @@
+ 
+ void Positioner::savePositionsConfig()
+ {
++    if (m_applyingSyncedPositions) {
++        return;
++    }
+     if (m_applet && m_enabled && screenInUse() && !m_resolution.isEmpty()) {
+         auto confdata = loadConfigData();
+         auto doc = QJsonDocument::fromJson(confdata.toUtf8());
+@@ -1074,11 +1096,57 @@
+         root.insert(m_resolution, QJsonArray::fromStringList(positions()));
+ 
+         const QByteArray data = QJsonDocument(root).toJson(QJsonDocument::Compact);
++        const QByteArray changedJson = prepareAndGetChangedPositionsJson();
+         auto config = m_applet->config().group(QStringLiteral("General"));
+         config.writeEntry(QStringLiteral("lastResolution"), m_resolution);
+         config.writeEntry(QStringLiteral("positions"), data);
+-        config.writeEntry(u"changedPositions"_s, prepareAndGetChangedPositionsJson());
++        config.writeEntry(u"changedPositions"_s, changedJson);
+         Q_EMIT m_applet->configNeedsSaving();
++
++        // Live-mirror desktop icon positions to all other activities on this screen.
++        Plasma::Containment *cont = m_applet->containment();
++        if (cont && cont == m_applet
++            && (cont->containmentType() == Plasma::Containment::Desktop || cont->containmentType() == Plasma::Containment::Custom)
++            && cont->isUiReady()
++            && (m_positionsHeader.has_value() || m_folderModel->unsortedModeOnDrop())
++            && ScreenMapper::instance()->isCurrentActivity(cont->activity())) {
++            const int rawMyScreen = static_cast<int>(cont->screen());
++            const int myScreen = rawMyScreen >= 0 ? rawMyScreen : cont->config().readEntry("lastScreen", -1);
++            if (myScreen >= 0 && cont->corona()) {
++                const auto allConts = cont->corona()->containments();
++                for (Plasma::Containment *other : allConts) {
++                    if (!other || other == cont || other->destroyed() || other->activity() == cont->activity()) {
++                        continue;
++                    }
++                    if (other->containmentType() != Plasma::Containment::Desktop && other->containmentType() != Plasma::Containment::Custom) {
++                        continue;
++                    }
++                    const int rawOtherScreen = static_cast<int>(other->screen());
++                    const int otherScreen = rawOtherScreen >= 0 ? rawOtherScreen : other->config().readEntry("lastScreen", -1);
++                    if (otherScreen != myScreen) {
++                        continue;
++                    }
++                    KConfigGroup otherGen = other->config().group(QStringLiteral("General"));
++                    otherGen.writeEntry(QStringLiteral("lastResolution"), m_resolution);
++                    otherGen.writeEntry(QStringLiteral("positions"), data);
++                    otherGen.writeEntry(u"changedPositions"_s, changedJson);
++                }
++                for (Positioner *otherPos : std::as_const(s_instances)) {
++                    if (!otherPos || otherPos == this || !otherPos->m_applet) {
++                        continue;
++                    }
++                    Plasma::Containment *otherCont = otherPos->m_applet->containment();
++                    if (!otherCont || otherCont != otherPos->m_applet || otherCont->activity() == cont->activity()) {
++                        continue;
++                    }
++                    const int rawOtherScreen = static_cast<int>(otherCont->screen());
++                    const int otherScreen = rawOtherScreen >= 0 ? rawOtherScreen : otherCont->config().readEntry("lastScreen", -1);
++                    if (otherScreen == myScreen) {
++                        otherPos->reloadSyncedPositions();
++                    }
++                }
++            }
++        }
+     }
+ }
+ 

@@ -1,0 +1,714 @@
+diff -ruN after-clone/shell/shellcorona.cpp fixed/shell/shellcorona.cpp
+--- a/shell/shellcorona.cpp	2026-12-20 16:23:38.747725623 +0000
++++ b/shell/shellcorona.cpp	2026-12-20 16:26:18.554196592 +0000
+@@ -22,6 +22,7 @@
+ #include <QMenu>
+ #include <QQmlContext>
+ #include <QQuickItemGrabResult>
++#include <QScopedValueRollback>
+ #include <QScreen>
+ #include <QUrl>
+ #include <QVariant>
+@@ -1579,10 +1580,14 @@
+         plugin = defaultContainmentPlugin();
+     }
+ 
+-    Plasma::Containment *containment = containmentForScreen(screenNum, activity, plugin, QVariantList());
+-    Q_ASSERT(containment);
++    Plasma::Containment *containment = nullptr;
++    {
++        QScopedValueRollback<bool> guard(m_syncingContainments, true);
++        containment = containmentForScreen(screenNum, activity, plugin, QVariantList());
++        Q_ASSERT(containment);
+ 
+-    cloneContainmentConfigFromBase(containment, screenNum, activity);
++        cloneContainmentConfigFromBase(containment, screenNum, activity);
++    }
+ 
+     return containment;
+ }
+@@ -1602,6 +1607,134 @@
+     return activities.first();
+ }
+ 
++static bool isDesktopContainmentForSync(const Plasma::Containment *c)
++{
++    return c && !c->destroyed()
++        && (c->containmentType() == Plasma::Containment::Desktop || c->containmentType() == Plasma::Containment::Custom);
++}
++
++static bool isPositionSyncKey(const QString &key)
++{
++    return key == u"positions"_s || key == u"changedPositions"_s || key == u"lastResolution"_s;
++}
++
++static int screenIdForContainmentSync(const Plasma::Containment *c)
++{
++    const int s = static_cast<int>(c->screen());
++    if (s >= 0) {
++        return s;
++    }
++    return c->config().readEntry("lastScreen", -1);
++}
++
++static void copyConfigGroupRecursiveSync(const KConfigGroup &src, KConfigGroup &dst)
++{
++    if (!src.exists()) {
++        return;
++    }
++    src.copyTo(&dst);
++}
++
++static void writePropertyMapPreservingPositions(KConfigPropertyMap *dstCfgMap, KConfigGroup &dstGeneral, KConfigGroup &dstSharedGeneral)
++{
++    const bool hadPositions = dstGeneral.hasKey(u"positions"_s);
++    const QString savedPositions = hadPositions ? dstGeneral.readEntry(u"positions"_s, QString()) : QString();
++    const bool hadChanged = dstGeneral.hasKey(u"changedPositions"_s);
++    const QString savedChanged = hadChanged ? dstGeneral.readEntry(u"changedPositions"_s, QString()) : QString();
++    const bool hadLastRes = dstGeneral.hasKey(u"lastResolution"_s);
++    const QString savedLastRes = hadLastRes ? dstGeneral.readEntry(u"lastResolution"_s, QString()) : QString();
++
++    dstCfgMap->writeConfig();
++
++    // Restore raw JSON position keys after KConfigPropertyMap::writeConfig(),
++    // because main.xml declares `positions` as StringList while Positioner stores JSON.
++    if (hadPositions && !savedPositions.isEmpty()) {
++        dstGeneral.writeEntry(u"positions"_s, savedPositions);
++        dstSharedGeneral.writeEntry(u"positions"_s, savedPositions);
++    }
++    if (hadChanged && !savedChanged.isEmpty() && (savedChanged != u"{}"_s || !dstGeneral.hasKey(u"changedPositions"_s))) {
++        dstGeneral.writeEntry(u"changedPositions"_s, savedChanged);
++        dstSharedGeneral.writeEntry(u"changedPositions"_s, savedChanged);
++    }
++    if (hadLastRes && !savedLastRes.isEmpty()) {
++        dstGeneral.writeEntry(u"lastResolution"_s, savedLastRes);
++        dstSharedGeneral.writeEntry(u"lastResolution"_s, savedLastRes);
++    }
++}
++
++static void copyPositionKeysSafely(const KConfigGroup &srcGeneral, KConfigGroup &dstGeneral, KConfigGroup &dstSharedGeneral)
++{
++    if (srcGeneral.hasKey(u"positions"_s)) {
++        const QString pos = srcGeneral.readEntry(u"positions"_s, QString());
++        if (!pos.isEmpty()) {
++            dstGeneral.writeEntry(u"positions"_s, pos);
++            dstSharedGeneral.writeEntry(u"positions"_s, pos);
++        }
++    }
++    if (srcGeneral.hasKey(u"changedPositions"_s)) {
++        const QString changed = srcGeneral.readEntry(u"changedPositions"_s, QString());
++        if (!changed.isEmpty() && (changed != u"{}"_s || !dstGeneral.hasKey(u"changedPositions"_s))) {
++            dstGeneral.writeEntry(u"changedPositions"_s, changed);
++            dstSharedGeneral.writeEntry(u"changedPositions"_s, changed);
++        }
++    }
++    if (srcGeneral.hasKey(u"lastResolution"_s)) {
++        const QString lastRes = srcGeneral.readEntry(u"lastResolution"_s, QString());
++        if (!lastRes.isEmpty()) {
++            dstGeneral.writeEntry(u"lastResolution"_s, lastRes);
++            dstSharedGeneral.writeEntry(u"lastResolution"_s, lastRes);
++        }
++    }
++}
++
++static void syncGeneralConfigFromSource(Plasma::Containment *src, Plasma::Containment *dst, KConfigGroup &dstShared)
++{
++    KConfigGroup srcCg = src->config();
++    KConfigGroup srcGeneral(&srcCg, u"General"_s);
++    KConfigGroup dstCg = dst->config();
++    KConfigGroup dstGeneral(&dstCg, u"General"_s);
++    KConfigGroup dstSharedGeneral(&dstShared, u"General"_s);
++
++    // Copy non-position entries cleanly from srcGeneral without ever wiping dst positions.
++    const auto srcKeys = srcGeneral.keyList();
++    for (const QString &key : srcKeys) {
++        if (isPositionSyncKey(key)) {
++            continue;
++        }
++        const QString raw = srcGeneral.readEntry(key, QString());
++        dstGeneral.writeEntry(key, raw);
++        dstSharedGeneral.writeEntry(key, raw);
++    }
++    copyPositionKeysSafely(srcGeneral, dstGeneral, dstSharedGeneral);
++
++    KConfigPropertyMap *srcCfgMap = src->configuration();
++    KConfigPropertyMap *dstCfgMap = dst->configuration();
++    if (dstCfgMap) {
++        const bool srcReady = src->isUiReady();
++        const auto keys = dstCfgMap->keys();
++        bool mapChanged = false;
++        for (const QString &key : keys) {
++            if (key.endsWith(QLatin1String("Default")) || isPositionSyncKey(key)) {
++                continue;
++            }
++            const QVariant currentVal = dstCfgMap->value(key);
++            QVariant val;
++            if (srcGeneral.hasKey(key)) {
++                val = currentVal.isValid() ? srcGeneral.readEntry(key, currentVal) : QVariant(srcGeneral.readEntry(key, QString()));
++            } else if (srcCfgMap && srcReady) {
++                val = srcCfgMap->value(key);
++            }
++            if (val.isValid() && currentVal != val) {
++                dstCfgMap->insert(key, val);
++                mapChanged = true;
++            }
++        }
++        if (mapChanged) {
++            writePropertyMapPreservingPositions(dstCfgMap, dstGeneral, dstSharedGeneral);
++        }
++    }
++}
++
+ void ShellCorona::cloneContainmentConfigFromBase(Plasma::Containment *containment, uint screenNum, const QString &activity)
+ {
+     if (!containment || activity.isEmpty()) {
+@@ -1613,9 +1746,15 @@
+         return;
+     }
+ 
++    QScopedValueRollback<bool> guard(m_syncingContainments, true);
++
+     KConfigGroup targetCg2 = containment->config();
+-    // Only clone into brand-new containments so existing activities keep their customization.
+-    if (targetCg2.hasGroup(u"Wallpaper"_s) || !targetCg2.group(u"General"_s).entryMap().isEmpty()) {
++    if (targetCg2.readEntry("lastScreen", -1) < 0) {
++        targetCg2.writeEntry("lastScreen", static_cast<int>(screenNum));
++    }
++
++    // Only clone into brand-new containments so existing activities aren't reset mid-session.
++    if (targetCg2.hasGroup(u"Wallpaper"_s) || targetCg2.group(u"General"_s).hasKey(u"positions"_s) || targetCg2.group(u"General"_s).hasKey(u"iconSize"_s)) {
+         return;
+     }
+ 
+@@ -1646,12 +1785,14 @@
+     }
+ 
+     KConfigGroup baseCg = baseContainment->config();
+-    KConfigGroup targetCg(KSharedConfig::openConfig(baseCg.config()->name()), u"Containments"_s);
+-    targetCg = KConfigGroup(&targetCg, QString::number(containment->id()));
++    KSharedConfig::Ptr sharedCfg = KSharedConfig::openConfig(baseCg.config()->name());
++    KConfigGroup sharedContainments(sharedCfg, u"Containments"_s);
++    KConfigGroup targetCg(&sharedContainments, QString::number(containment->id()));
++    targetCg.writeEntry("lastScreen", static_cast<int>(screenNum));
+ 
+     const auto groups = baseCg.groupList();
+     for (const QString &group : groups) {
+-        if (group == QLatin1String("Applets") || group == QLatin1String("ConfigDialog")) {
++        if (group == QLatin1String("Applets") || group == QLatin1String("ConfigDialog") || group == QLatin1String("General")) {
+             continue;
+         }
+         KConfigGroup srcSub(&baseCg, group);
+@@ -1670,13 +1811,417 @@
+         }
+     }
+ 
++    syncGeneralConfigFromSource(baseContainment, containment, targetCg);
++
+     const QString wallpaperPlugin = baseContainment->wallpaperPlugin();
+     if (!wallpaperPlugin.isEmpty()) {
++        targetCg.writeEntry(u"wallpaperplugin"_s, wallpaperPlugin);
++        targetCg2.writeEntry(u"wallpaperplugin"_s, wallpaperPlugin);
+         containment->setWallpaperPlugin(wallpaperPlugin);
+     }
++
++    if (auto *srcWpObj = baseContainment->property("wallpaperGraphicsObject").value<QObject *>()) {
++        if (auto *srcWpMap = srcWpObj->property("configuration").value<KConfigPropertyMap *>()) {
++            if (auto *dstWpObj = containment->property("wallpaperGraphicsObject").value<QObject *>()) {
++                if (auto *dstWpMap = dstWpObj->property("configuration").value<KConfigPropertyMap *>()) {
++                    const auto keys = srcWpMap->keys();
++                    for (const QString &key : keys) {
++                        if (key.endsWith(QLatin1String("Default"))) {
++                            continue;
++                        }
++                        const QVariant val = srcWpMap->value(key);
++                        if (val.isValid() && dstWpMap->value(key) != val) {
++                            dstWpMap->insert(key, val);
++                        }
++                    }
++                    dstWpMap->writeConfig();
++                }
++            }
++        }
++    }
++
++    containment->config().sync();
++    sharedCfg->sync();
++    requestConfigSync();
++}
++
++void ShellCorona::syncGeneralKeyToSiblings(Plasma::Containment *source, const QString &key, const QVariant &value)
++{
++    if (m_syncingContainments || !isDesktopContainmentForSync(source) || !source->isUiReady()) {
++        return;
++    }
++    if (source->activity() != m_activityController->currentActivity()) {
++        return;
++    }
++    if (key.endsWith(QLatin1String("Default")) || isPositionSyncKey(key) || !value.isValid()) {
++        return;
++    }
++    const int screenNum = screenIdForContainmentSync(source);
++    if (screenNum < 0) {
++        return;
++    }
++
++    QScopedValueRollback<bool> guard(m_syncingContainments, true);
++
++    KSharedConfig::Ptr sharedCfg = KSharedConfig::openConfig(source->config().config()->name());
++    KConfigGroup sharedContainments(sharedCfg, u"Containments"_s);
++
++    bool anyChanged = false;
++    const auto allContainments = containments();
++    for (Plasma::Containment *other : allContainments) {
++        if (!isDesktopContainmentForSync(other) || other == source) {
++            continue;
++        }
++        if (other->activity() == source->activity() || screenIdForContainmentSync(other) != screenNum) {
++            continue;
++        }
++        KConfigGroup dstCg = other->config();
++        KConfigGroup dstGeneral(&dstCg, u"General"_s);
++        KConfigGroup dstShared(&sharedContainments, QString::number(other->id()));
++        KConfigGroup dstSharedGeneral(&dstShared, u"General"_s);
++
++        if (KConfigPropertyMap *dstCfgMap = other->configuration()) {
++            if (dstCfgMap->value(key) != value) {
++                dstCfgMap->insert(key, value);
++                writePropertyMapPreservingPositions(dstCfgMap, dstGeneral, dstSharedGeneral);
++                if (dstGeneral.hasKey(key)) {
++                    dstSharedGeneral.writeEntry(key, dstGeneral.readEntry(key, QString()));
++                } else if (dstSharedGeneral.hasKey(key)) {
++                    dstSharedGeneral.deleteEntry(key);
++                }
++                anyChanged = true;
++            }
++        }
++    }
++
++    if (anyChanged) {
++        requestConfigSync();
++    }
++}
++
++void ShellCorona::syncWallpaperKeyToSiblings(Plasma::Containment *source, const QString &key, const QVariant &value)
++{
++    if (m_syncingContainments || !isDesktopContainmentForSync(source) || !source->isUiReady()) {
++        return;
++    }
++    if (source->activity() != m_activityController->currentActivity()) {
++        return;
++    }
++    if (key.endsWith(QLatin1String("Default")) || !value.isValid()) {
++        return;
++    }
++    const int screenNum = screenIdForContainmentSync(source);
++    const QString srcWpPlugin = source->wallpaperPlugin();
++    if (screenNum < 0 || srcWpPlugin.isEmpty()) {
++        return;
++    }
++
++    QScopedValueRollback<bool> guard(m_syncingContainments, true);
++
++    KSharedConfig::Ptr sharedCfg = KSharedConfig::openConfig(source->config().config()->name());
++    KConfigGroup sharedContainments(sharedCfg, u"Containments"_s);
++
++    bool anyChanged = false;
++    const auto allContainments = containments();
++    for (Plasma::Containment *other : allContainments) {
++        if (!isDesktopContainmentForSync(other) || other == source) {
++            continue;
++        }
++        if (other->activity() == source->activity() || screenIdForContainmentSync(other) != screenNum) {
++            continue;
++        }
++        KConfigGroup dstCg = other->config();
++        KConfigGroup dstWpSub = dstCg.group(u"Wallpaper"_s).group(srcWpPlugin);
++        KConfigGroup dstShared(&sharedContainments, QString::number(other->id()));
++        KConfigGroup dstSharedWpSub = dstShared.group(u"Wallpaper"_s).group(srcWpPlugin);
++
++        if (other->wallpaperPlugin() != srcWpPlugin) {
++            const KConfigGroup srcWpRoot = source->config().group(u"Wallpaper"_s);
++            KConfigGroup dstWpRoot = dstCg.group(u"Wallpaper"_s);
++            KConfigGroup dstSharedWpRoot = dstShared.group(u"Wallpaper"_s);
++            copyConfigGroupRecursiveSync(srcWpRoot, dstWpRoot);
++            copyConfigGroupRecursiveSync(srcWpRoot, dstSharedWpRoot);
++            dstCg.writeEntry(u"wallpaperplugin"_s, srcWpPlugin);
++            dstShared.writeEntry(u"wallpaperplugin"_s, srcWpPlugin);
++            other->setWallpaperPlugin(srcWpPlugin);
++            anyChanged = true;
++            continue;
++        }
++
++        if (auto *otherWpObj = other->property("wallpaperGraphicsObject").value<QObject *>()) {
++            if (auto *otherWpMap = otherWpObj->property("configuration").value<KConfigPropertyMap *>()) {
++                if (otherWpMap->value(key) != value) {
++                    otherWpMap->insert(key, value);
++                    otherWpMap->writeConfig();
++                    if (dstWpSub.hasKey(key)) {
++                        dstSharedWpSub.writeEntry(key, dstWpSub.readEntry(key, QString()));
++                    } else if (dstSharedWpSub.hasKey(key)) {
++                        dstSharedWpSub.deleteEntry(key);
++                    }
++                    anyChanged = true;
++                }
++            }
++        } else {
++            const QVariant current = dstWpSub.readEntry(key, value);
++            if (current != value || !dstWpSub.hasKey(key)) {
++                dstWpSub.writeEntry(key, value);
++                dstSharedWpSub.writeEntry(key, value);
++                anyChanged = true;
++            }
++        }
++    }
++
++    if (anyChanged) {
++        requestConfigSync();
++    }
++}
++
++void ShellCorona::syncWallpaperPluginToSiblings(Plasma::Containment *source)
++{
++    if (m_syncingContainments || !isDesktopContainmentForSync(source) || !source->isUiReady()) {
++        return;
++    }
++    if (source->activity() != m_activityController->currentActivity()) {
++        return;
++    }
++    const int screenNum = screenIdForContainmentSync(source);
++    const QString srcWpPlugin = source->wallpaperPlugin();
++    if (screenNum < 0 || srcWpPlugin.isEmpty()) {
++        return;
++    }
++
++    QScopedValueRollback<bool> guard(m_syncingContainments, true);
++
++    KConfigGroup srcCg = source->config();
++    KConfigGroup srcWallpaper(&srcCg, u"Wallpaper"_s);
++    KSharedConfig::Ptr sharedCfg = KSharedConfig::openConfig(srcCg.config()->name());
++    KConfigGroup sharedContainments(sharedCfg, u"Containments"_s);
++
++    bool anyChanged = false;
++    const auto allContainments = containments();
++    for (Plasma::Containment *other : allContainments) {
++        if (!isDesktopContainmentForSync(other) || other == source) {
++            continue;
++        }
++        if (other->activity() == source->activity() || screenIdForContainmentSync(other) != screenNum) {
++            continue;
++        }
++        KConfigGroup dstCg = other->config();
++        KConfigGroup dstShared(&sharedContainments, QString::number(other->id()));
++        KConfigGroup dstWallpaper(&dstCg, u"Wallpaper"_s);
++        KConfigGroup dstSharedWallpaper(&dstShared, u"Wallpaper"_s);
++        copyConfigGroupRecursiveSync(srcWallpaper, dstWallpaper);
++        copyConfigGroupRecursiveSync(srcWallpaper, dstSharedWallpaper);
++        dstCg.writeEntry(u"wallpaperplugin"_s, srcWpPlugin);
++        dstShared.writeEntry(u"wallpaperplugin"_s, srcWpPlugin);
++        if (other->wallpaperPlugin() != srcWpPlugin) {
++            other->setWallpaperPlugin(srcWpPlugin);
++        }
++        anyChanged = true;
++    }
++
++    if (anyChanged) {
++        requestConfigSync();
++    }
++}
++
++void ShellCorona::syncItemGeometriesToSiblings(Plasma::Containment *source)
++{
++    if (m_syncingContainments || !isDesktopContainmentForSync(source) || !source->isUiReady()) {
++        return;
++    }
++    if (source->activity() != m_activityController->currentActivity()) {
++        return;
++    }
++    const int screenNum = screenIdForContainmentSync(source);
++    if (screenNum < 0) {
++        return;
++    }
++
++    QScopedValueRollback<bool> guard(m_syncingContainments, true);
++
++    KConfigGroup srcCg = source->config();
++    const QMap<QString, QString> srcRootEntries = srcCg.entryMap();
++    KSharedConfig::Ptr sharedCfg = KSharedConfig::openConfig(srcCg.config()->name());
++    KConfigGroup sharedContainments(sharedCfg, u"Containments"_s);
++
++    bool anyChanged = false;
++    const auto allContainments = containments();
++    for (Plasma::Containment *other : allContainments) {
++        if (!isDesktopContainmentForSync(other) || other == source) {
++            continue;
++        }
++        if (other->activity() == source->activity() || screenIdForContainmentSync(other) != screenNum) {
++            continue;
++        }
++        KConfigGroup dstCg = other->config();
++        KConfigGroup dstShared(&sharedContainments, QString::number(other->id()));
++        for (auto it = srcRootEntries.constBegin(); it != srcRootEntries.constEnd(); ++it) {
++            if (it.key().startsWith(u"ItemGeometries"_s)) {
++                if (dstCg.readEntry(it.key(), QString()) != it.value()) {
++                    dstCg.writeEntry(it.key(), it.value());
++                    dstShared.writeEntry(it.key(), it.value());
++                    anyChanged = true;
++                }
++            }
++        }
++    }
++
++    if (anyChanged) {
++        requestConfigSync();
++    }
++}
++
++void ShellCorona::syncWallpaperParamsToSiblings(Plasma::Containment *source, const QString &wallpaperPlugin, const QVariantMap &parameters, uint screenNum)
++{
++    if (m_syncingContainments || !source || wallpaperPlugin.isEmpty()) {
++        return;
++    }
++    QScopedValueRollback<bool> guard(m_syncingContainments, true);
++
++    KSharedConfig::Ptr sharedCfg = KSharedConfig::openConfig(source->config().config()->name());
++    KConfigGroup sharedContainments(sharedCfg, u"Containments"_s);
++
++    const auto allContainments = containments();
++    for (Plasma::Containment *other : allContainments) {
++        if (!isDesktopContainmentForSync(other) || other == source) {
++            continue;
++        }
++        if (other->activity() == source->activity()) {
++            continue;
++        }
++        if (screenIdForContainmentSync(other) != static_cast<int>(screenNum)) {
++            continue;
++        }
++
++        KConfigGroup otherWpCg = other->config().group(u"Wallpaper"_s).group(wallpaperPlugin);
++        KConfigGroup otherShared = KConfigGroup(&sharedContainments, QString::number(other->id()));
++
++        KConfigPropertyMap *otherConfig = nullptr;
++        bool ownConfig = false;
++        if (wallpaperPlugin != other->wallpaperPlugin()) {
++            KPackage::Package pkg = KPackage::PackageLoader::self()->loadPackage(QStringLiteral("Plasma/Generic"));
++            pkg.setDefaultPackageRoot(QStringLiteral(PLASMA_RELATIVE_DATA_INSTALL_DIR "/wallpapers"));
++            pkg.setPath(wallpaperPlugin);
++            QFile file(pkg.filePath("config", QStringLiteral("main.xml")));
++            otherConfig = new KConfigPropertyMap(new KConfigLoader(otherWpCg, &file, this), this);
++            ownConfig = true;
++        } else if (auto *wpObj = other->property("wallpaperGraphicsObject").value<QObject *>()) {
++            otherConfig = wpObj->property("configuration").value<KConfigPropertyMap *>();
++        }
++
++        if (otherConfig) {
++            const auto items = otherConfig->keys();
++            for (const QString &itemName : items) {
++                auto it = parameters.find(itemName);
++                if (it != parameters.end()) {
++                    if (it.value().metaType() == QMetaType::fromType<QDBusArgument>()) {
++                        const auto &dbusArg = get<QDBusArgument>(it.value());
++                        if (dbusArg.currentSignature() == QLatin1String("(u)")) {
++                            QColor color;
++                            dbusArg >> color;
++                            otherConfig->insert(itemName, color);
++                        }
++                    } else {
++                        otherConfig->insert(itemName, it.value());
++                    }
++                }
++            }
++            otherConfig->writeConfig();
++            if (ownConfig) {
++                otherConfig->deleteLater();
++            }
++        }
++
++        KConfigGroup srcWpRoot = source->config().group(u"Wallpaper"_s);
++        KConfigGroup otherWpRoot = other->config().group(u"Wallpaper"_s);
++        KConfigGroup otherSharedWpRoot = otherShared.group(u"Wallpaper"_s);
++        copyConfigGroupRecursiveSync(srcWpRoot, otherWpRoot);
++        copyConfigGroupRecursiveSync(srcWpRoot, otherSharedWpRoot);
++        other->config().writeEntry(u"wallpaperplugin"_s, wallpaperPlugin);
++        otherShared.writeEntry(u"wallpaperplugin"_s, wallpaperPlugin);
++        other->setWallpaperPlugin(wallpaperPlugin);
++    }
++
+     requestConfigSync();
+ }
+ 
++void ShellCorona::syncAllActivitiesFromBase()
++{
++    if (m_didInitialActivitySync) {
++        return;
++    }
++    const QString baseId = baseActivityId();
++    if (baseId.isEmpty()) {
++        return;
++    }
++    const auto baseContainments = containmentsForActivity(baseId);
++    if (baseContainments.isEmpty()) {
++        return;
++    }
++    m_didInitialActivitySync = true;
++
++    QScopedValueRollback<bool> guard(m_syncingContainments, true);
++
++    KSharedConfig::Ptr sharedCfg = KSharedConfig::openConfig(config()->name());
++    KConfigGroup sharedContainments(sharedCfg, u"Containments"_s);
++
++    bool anyChanged = false;
++    const auto allContainments = containments();
++    for (Plasma::Containment *baseCont : baseContainments) {
++        if (!isDesktopContainmentForSync(baseCont)) {
++            continue;
++        }
++        const int screenNum = screenIdForContainmentSync(baseCont);
++        if (screenNum < 0) {
++            continue;
++        }
++        KConfigGroup baseCg = baseCont->config();
++        KConfigGroup baseWp = baseCg.group(u"Wallpaper"_s);
++        const QString baseWpPlugin = baseCont->wallpaperPlugin();
++        const QMap<QString, QString> baseRootEntries = baseCg.entryMap();
++
++        for (Plasma::Containment *other : allContainments) {
++            if (!isDesktopContainmentForSync(other) || other == baseCont || other->activity() == baseId) {
++                continue;
++            }
++            if (screenIdForContainmentSync(other) != screenNum) {
++                continue;
++            }
++            KConfigGroup dstCg = other->config();
++            KConfigGroup dstShared(&sharedContainments, QString::number(other->id()));
++
++            syncGeneralConfigFromSource(baseCont, other, dstShared);
++
++            if (baseWp.exists()) {
++                KConfigGroup dstWp(&dstCg, u"Wallpaper"_s);
++                KConfigGroup dstSharedWp(&dstShared, u"Wallpaper"_s);
++                copyConfigGroupRecursiveSync(baseWp, dstWp);
++                copyConfigGroupRecursiveSync(baseWp, dstSharedWp);
++            }
++            if (!baseWpPlugin.isEmpty()) {
++                dstCg.writeEntry(u"wallpaperplugin"_s, baseWpPlugin);
++                dstShared.writeEntry(u"wallpaperplugin"_s, baseWpPlugin);
++                if (other->wallpaperPlugin() != baseWpPlugin) {
++                    other->setWallpaperPlugin(baseWpPlugin);
++                }
++            }
++            for (auto it = baseRootEntries.constBegin(); it != baseRootEntries.constEnd(); ++it) {
++                if (it.key().startsWith(u"ItemGeometries"_s)) {
++                    dstCg.writeEntry(it.key(), it.value());
++                    dstShared.writeEntry(it.key(), it.value());
++                }
++            }
++            anyChanged = true;
++        }
++    }
++
++    if (anyChanged) {
++        sharedCfg->sync();
++        requestConfigSync();
++    }
++}
++
+ void ShellCorona::createWaitingPanels()
+ {
+     m_waitingPanels.removeAll(nullptr);
+@@ -1774,6 +2319,35 @@
+ 
+ void ShellCorona::handleContainmentAdded(Plasma::Containment *c)
+ {
++    if (isDesktopContainmentForSync(c)) {
++        connect(c, &Plasma::Containment::wallpaperPluginChanged, this, [this, c]() {
++            syncWallpaperPluginToSiblings(c);
++        });
++        connect(c, &Plasma::Containment::configNeedsSaving, this, [this, c]() {
++            syncItemGeometriesToSiblings(c);
++        });
++        if (KConfigPropertyMap *cfgMap = c->configuration()) {
++            connect(cfgMap, &QQmlPropertyMap::valueChanged, this, [this, c](const QString &key, const QVariant &value) {
++                syncGeneralKeyToSiblings(c, key, value);
++            });
++        }
++        auto hookWallpaperCfg = [this, c]() {
++            if (auto *wpObj = c->property("wallpaperGraphicsObject").value<QObject *>()) {
++                if (wpObj->property("_kde_wp_sync_hooked").toBool()) {
++                    return;
++                }
++                if (auto *wpMap = wpObj->property("configuration").value<KConfigPropertyMap *>()) {
++                    wpObj->setProperty("_kde_wp_sync_hooked", true);
++                    connect(wpMap, &QQmlPropertyMap::valueChanged, wpObj, [this, c](const QString &key, const QVariant &value) {
++                        syncWallpaperKeyToSiblings(c, key, value);
++                    });
++                }
++            }
++        };
++        connect(c, &Plasma::Containment::wallpaperGraphicsObjectChanged, this, hookWallpaperCfg);
++        hookWallpaperCfg();
++    }
++
+     connect(c, &Plasma::Containment::showAddWidgetsInterface, this, &ShellCorona::toggleWidgetExplorer);
+     connect(c, &Plasma::Containment::appletAlternativesRequested, this, &ShellCorona::showAlternativesForApplet);
+     connect(c, &Plasma::Containment::appletCreated, this, [this, c](Plasma::Applet *applet) {
+@@ -2081,6 +2655,8 @@
+     containment->setWallpaperPlugin(wallpaperPlugin);
+     containment->config().sync();
+ 
++    syncWallpaperParamsToSiblings(containment, wallpaperPlugin, parameters, screenNum);
++
+     Q_EMIT wallpaperChanged(screenNum);
+ }
+ 
+@@ -2180,6 +2756,8 @@
+             cont->destroy();
+         }
+     }
++
++    QTimer::singleShot(0, this, &ShellCorona::syncAllActivitiesFromBase);
+ }
+ 
+ void ShellCorona::currentActivityChanged(const QString &newActivity)
+@@ -2211,6 +2789,16 @@
+     }
+ 
+     m_activityContainmentPlugins.insert(id, defaultContainmentPlugin());
++
++    // Pre-create and pre-clone containments for newly created activities so
++    // switching into them already has Base's wallpaper, icon size, and positions.
++    static const QString nullUuid = QStringLiteral("00000000-0000-0000-0000-000000000000");
++    if (m_didInitialActivitySync && !m_desktopViewForScreen.isEmpty() && !id.isEmpty() && id != nullUuid && id != baseActivityId()) {
++        const auto screens = m_desktopViewForScreen.keys();
++        for (int screen : screens) {
++            createContainmentForActivity(id, screen);
++        }
++    }
+ }
+ 
+ void ShellCorona::activityRemoved(const QString &id)
+diff -ruN after-clone/shell/shellcorona.h fixed/shell/shellcorona.h
+--- a/shell/shellcorona.h	2026-12-20 16:23:38.746997050 +0000
++++ b/shell/shellcorona.h	2026-12-20 16:24:27.591689292 +0000
+@@ -286,6 +286,12 @@
+     DesktopView *desktopForScreen(QScreen *screen) const;
+     QString baseActivityId() const;
+     void cloneContainmentConfigFromBase(Plasma::Containment *containment, uint screenNum, const QString &activity);
++    void syncGeneralKeyToSiblings(Plasma::Containment *source, const QString &key, const QVariant &value);
++    void syncWallpaperKeyToSiblings(Plasma::Containment *source, const QString &key, const QVariant &value);
++    void syncWallpaperPluginToSiblings(Plasma::Containment *source);
++    void syncItemGeometriesToSiblings(Plasma::Containment *source);
++    void syncWallpaperParamsToSiblings(Plasma::Containment *source, const QString &wallpaperPlugin, const QVariantMap &parameters, uint screenNum);
++    void syncAllActivitiesFromBase();
+     void setupWaylandIntegration();
+     void executeSetupPlasmoidScript(Plasma::Containment *containment, Plasma::Applet *applet);
+     void checkAllDesktopsUiReady();
+@@ -330,6 +336,8 @@
+     QPointer<KWayland::Client::PlasmaWindow> m_previousPlasmaWindow;
+     bool m_closingDown : 1;
+     bool m_screenReorderInProgress = false;
++    bool m_syncingContainments = false;
++    bool m_didInitialActivitySync = false;
+     QString m_testModeLayout;
+     Plasma::Applet *m_showingAlternatives = nullptr;
+ 

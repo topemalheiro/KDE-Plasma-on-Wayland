@@ -1,0 +1,187 @@
+--- a/containments/desktop/plugins/folder/screenmapper.h	2026-12-01 07:44:30.000000000 +0000
++++ b/containments/desktop/plugins/folder/screenmapper.h	2026-12-20 10:57:46.411089407 +0000
+@@ -11,12 +11,18 @@
+ #include <QList>
+ #include <QObject>
+ #include <QPointer>
++#include <QSet>
+ #include <QVariantHash>
+ 
+ #include <Plasma/Corona>
+ 
+ class QTimer;
+ 
++namespace KActivities
++{
++class Consumer;
++}
++
+ class ScreenMapper : public QObject
+ {
+     Q_OBJECT
+@@ -90,6 +96,9 @@
+     QStringList disabledScreensMap() const;
+     void saveDisabledScreensMap() const;
+     void readDisabledScreensMap(const QStringList &serializedMap);
++    void seedKnownActivities();
++    QString findBaseActivityId() const;
++    void ensureActivityCloned(const QString &activity);
+ 
+     ScreenMapper(QObject *parent = nullptr);
+ 
+@@ -100,6 +109,9 @@
+     QList<std::pair<int /* screen */, QString /* activity ID */>> m_availableScreens;
+     QHash<const QObject *, std::tuple<int, QString, QUrl>> m_screenOwners;
+     QPointer<Plasma::Corona> m_corona;
++    KActivities::Consumer *m_activityConsumer = nullptr;
++    QSet<QString> m_knownActivities;
++    bool m_activitiesInitialized = false;
+     QTimer *const m_screenMappingChangedTimer;
+     bool m_sharedDesktops = false; // all screens share the same desktops, disabling the screen mapping
+     bool m_disabledScreensMapDirty = false;
+--- a/containments/desktop/plugins/folder/screenmapper.cpp	2026-12-01 07:44:30.000000000 +0000
++++ b/containments/desktop/plugins/folder/screenmapper.cpp	2026-12-20 10:57:46.411344036 +0000
+@@ -19,6 +19,7 @@
+ #include <KConfigGroup>
+ #include <Plasma/Corona>
+ #include <PlasmaActivities/Consumer>
++#include <PlasmaActivities/Info>
+ #include <chrono>
+ 
+ #include "debug.h"
+@@ -78,6 +79,7 @@
+     if (screenId < 0) {
+         return;
+     }
++    ensureActivityCloned(activity);
+     m_screenOwners.insert(owner, {screenId, activity, screenUrl});
+     addScreen(screenId, activity, screenUrl);
+ }
+@@ -220,6 +222,9 @@
+         return;
+     }
+ 
++    if (!activity.isEmpty()) {
++        m_knownActivities.insert(activity);
++    }
+     m_screenItemMap[std::make_pair(url, activity)] = screen;
+ 
+     if (behavior == DelayedSignal) {
+@@ -315,8 +320,117 @@
+ 
+             const QStringList serializedMap = group.readEntry(QStringLiteral("itemsOnDisabledScreens"), QStringList{});
+             readDisabledScreensMap(serializedMap);
++
++            // Seed known activities from already persisted mappings so we never overwrite them.
++            for (auto it = m_screenItemMap.constBegin(); it != m_screenItemMap.constEnd(); ++it) {
++                if (!it.key().second.isEmpty()) {
++                    m_knownActivities.insert(it.key().second);
++                }
++            }
++            for (auto it = m_itemsOnDisabledScreensMap.constBegin(); it != m_itemsOnDisabledScreensMap.constEnd(); ++it) {
++                if (!it.key().second.isEmpty()) {
++                    m_knownActivities.insert(it.key().second);
++                }
++            }
++
++            if (!m_activityConsumer) {
++                m_activityConsumer = new KActivities::Consumer(this);
++                connect(m_activityConsumer, &KActivities::Consumer::serviceStatusChanged, this, [this](KActivities::Consumer::ServiceStatus status) {
++                    if (status == KActivities::Consumer::Running) {
++                        seedKnownActivities();
++                    }
++                });
++                connect(m_activityConsumer, &KActivities::Consumer::activityAdded, this, [this](const QString &activityId) {
++                    ensureActivityCloned(activityId);
++                });
++                connect(m_activityConsumer, &KActivities::Consumer::activityRemoved, this, [this](const QString &activityId) {
++                    m_knownActivities.remove(activityId);
++                });
++                if (m_activityConsumer->serviceStatus() == KActivities::Consumer::Running) {
++                    seedKnownActivities();
++                }
++            }
++        }
++    }
++}
++
++void ScreenMapper::seedKnownActivities()
++{
++    if (!m_activityConsumer || m_activityConsumer->serviceStatus() != KActivities::Consumer::Running) {
++        return;
++    }
++    const QStringList existing = m_activityConsumer->activities();
++    for (const QString &id : existing) {
++        if (!id.isEmpty()) {
++            m_knownActivities.insert(id);
++        }
++    }
++    m_activitiesInitialized = true;
++}
++
++QString ScreenMapper::findBaseActivityId() const
++{
++    if (!m_activityConsumer || m_activityConsumer->serviceStatus() != KActivities::Consumer::Running) {
++        return {};
++    }
++    const QStringList activities = m_activityConsumer->activities();
++    if (activities.isEmpty()) {
++        return {};
++    }
++    for (const QString &id : activities) {
++        const KActivities::Info info(id);
++        if (info.name() == QLatin1String("Base")) {
++            return id;
++        }
++    }
++    return activities.first();
++}
++
++void ScreenMapper::ensureActivityCloned(const QString &activity)
++{
++    static const QString nullUuid = QStringLiteral("00000000-0000-0000-0000-000000000000");
++    if (!m_activitiesInitialized || activity.isEmpty() || activity == nullUuid || m_knownActivities.contains(activity)) {
++        return;
++    }
++
++    const QString baseId = findBaseActivityId();
++    if (baseId.isEmpty() || activity == baseId) {
++        m_knownActivities.insert(activity);
++        return;
++    }
++
++    // Never overwrite an activity that already has persisted mappings.
++    for (auto it = m_screenItemMap.constBegin(); it != m_screenItemMap.constEnd(); ++it) {
++        if (it.key().second == activity) {
++            m_knownActivities.insert(activity);
++            return;
+         }
+     }
++    for (auto it = m_itemsOnDisabledScreensMap.constBegin(); it != m_itemsOnDisabledScreensMap.constEnd(); ++it) {
++        if (it.key().second == activity) {
++            m_knownActivities.insert(activity);
++            return;
++        }
++    }
++
++    m_knownActivities.insert(activity);
++
++    QList<std::pair<QUrl, int>> toClone;
++    for (auto it = m_screenItemMap.constBegin(); it != m_screenItemMap.constEnd(); ++it) {
++        if (it.key().second == baseId) {
++            toClone.append(std::make_pair(it.key().first, it.value()));
++        }
++    }
++
++    if (toClone.isEmpty()) {
++        return;
++    }
++
++    for (const auto &[url, screen] : std::as_const(toClone)) {
++        m_screenItemMap[std::make_pair(url, activity)] = screen;
++    }
++
++    Q_EMIT screenMappingChanged();
+ }
+ 
+ QStringList ScreenMapper::screenMapping() const

@@ -13,6 +13,6 @@ function removeCurrentDesktop() {
     }
 }
 
-// Register global shortcuts
-registerShortcut("Create New Virtual Desktop", "Create a new virtual desktop at the end", "Meta+Ctrl+D", createDesktop);
-registerShortcut("Remove Current Virtual Desktop", "Remove the current virtual desktop", "Meta+Ctrl+Shift+D", removeCurrentDesktop);
+// Register global shortcuts (unbound by default; assign in Window Management)
+registerShortcut("Create New Virtual Desktop", "Create New Virtual Desktop", "", createDesktop);
+registerShortcut("Remove Current Virtual Desktop", "Remove Current Virtual Desktop", "", removeCurrentDesktop);

@@ -14,8 +14,8 @@ deny() {
 
 mapfile -t targets
 mapfile -t unique_targets < <(printf '%s\n' "${targets[@]}" | sort -u)
-if [[ ${#unique_targets[@]} -ne 2 || ${unique_targets[0]} != libplasma || ${unique_targets[1]} != plasma-desktop ]]; then
-    deny "libplasma and plasma-desktop must be installed together"
+if [[ ${#unique_targets[@]} -ne 4 || ${unique_targets[0]} != kwin || ${unique_targets[1]} != libplasma || ${unique_targets[2]} != plasma-desktop || ${unique_targets[3]} != plasma-workspace ]]; then
+    deny "kwin, libplasma, plasma-desktop, and plasma-workspace must be installed together"
 fi
 
 token="${KDE_POST_REPAIR_PLASMA_TOKEN:-}"

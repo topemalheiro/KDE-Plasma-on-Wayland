@@ -1,0 +1,123 @@
+--- a/shell/shellcorona.h	2026-12-01 07:45:46.000000000 +0000
++++ b/shell/shellcorona.h	2026-12-20 10:57:46.406328227 +0000
+@@ -284,6 +284,8 @@
+     void destroyDesktopsAndPanels();
+     void updateStruts();
+     DesktopView *desktopForScreen(QScreen *screen) const;
++    QString baseActivityId() const;
++    void cloneContainmentConfigFromBase(Plasma::Containment *containment, uint screenNum, const QString &activity);
+     void setupWaylandIntegration();
+     void executeSetupPlasmoidScript(Plasma::Containment *containment, Plasma::Applet *applet);
+     void checkAllDesktopsUiReady();
+--- a/shell/shellcorona.cpp	2026-12-01 07:45:46.000000000 +0000
++++ b/shell/shellcorona.cpp	2026-12-20 10:57:46.406857383 +0000
+@@ -42,6 +42,7 @@
+ 
+ #include <PlasmaActivities/Consumer>
+ #include <PlasmaActivities/Controller>
++#include <PlasmaActivities/Info>
+ 
+ #include <KWayland/Client/connection_thread.h>
+ #include <KWayland/Client/plasmashell.h>
+@@ -1581,9 +1582,101 @@
+     Plasma::Containment *containment = containmentForScreen(screenNum, activity, plugin, QVariantList());
+     Q_ASSERT(containment);
+ 
++    cloneContainmentConfigFromBase(containment, screenNum, activity);
++
+     return containment;
+ }
+ 
++QString ShellCorona::baseActivityId() const
++{
++    const QStringList activities = m_activityController->activities();
++    if (activities.isEmpty()) {
++        return {};
++    }
++    for (const QString &id : activities) {
++        const KActivities::Info info(id);
++        if (info.name() == QLatin1String("Base")) {
++            return id;
++        }
++    }
++    return activities.first();
++}
++
++void ShellCorona::cloneContainmentConfigFromBase(Plasma::Containment *containment, uint screenNum, const QString &activity)
++{
++    if (!containment || activity.isEmpty()) {
++        return;
++    }
++
++    const QString baseId = baseActivityId();
++    if (baseId.isEmpty() || activity == baseId) {
++        return;
++    }
++
++    KConfigGroup targetCg2 = containment->config();
++    // Only clone into brand-new containments so existing activities keep their customization.
++    if (targetCg2.hasGroup(u"Wallpaper"_s) || !targetCg2.group(u"General"_s).entryMap().isEmpty()) {
++        return;
++    }
++
++    Plasma::Containment *baseContainment = nullptr;
++    const auto baseContainments = containmentsForActivity(baseId);
++    for (Plasma::Containment *candidate : baseContainments) {
++        if (!candidate || candidate->destroyed() || candidate == containment) {
++            continue;
++        }
++        if (candidate->screen() == static_cast<int>(screenNum)) {
++            baseContainment = candidate;
++            break;
++        }
++    }
++    if (!baseContainment) {
++        for (Plasma::Containment *candidate : baseContainments) {
++            if (!candidate || candidate->destroyed() || candidate == containment) {
++                continue;
++            }
++            if (candidate->config().readEntry("lastScreen", -1) == static_cast<int>(screenNum)) {
++                baseContainment = candidate;
++                break;
++            }
++        }
++    }
++    if (!baseContainment) {
++        return;
++    }
++
++    KConfigGroup baseCg = baseContainment->config();
++    KConfigGroup targetCg(KSharedConfig::openConfig(baseCg.config()->name()), u"Containments"_s);
++    targetCg = KConfigGroup(&targetCg, QString::number(containment->id()));
++
++    const auto groups = baseCg.groupList();
++    for (const QString &group : groups) {
++        if (group == QLatin1String("Applets") || group == QLatin1String("ConfigDialog")) {
++            continue;
++        }
++        KConfigGroup srcSub(&baseCg, group);
++        KConfigGroup dstSub(&targetCg, group);
++        srcSub.copyTo(&dstSub);
++
++        KConfigGroup dstSub2(&targetCg2, group);
++        srcSub.copyTo(&dstSub2);
++    }
++
++    const QMap<QString, QString> entryMap = baseCg.entryMap();
++    for (auto it = entryMap.constBegin(); it != entryMap.constEnd(); ++it) {
++        if (it.key() == u"wallpaperplugin" || it.key().startsWith(u"ItemGeometries")) {
++            targetCg.writeEntry(it.key(), it.value());
++            targetCg2.writeEntry(it.key(), it.value());
++        }
++    }
++
++    const QString wallpaperPlugin = baseContainment->wallpaperPlugin();
++    if (!wallpaperPlugin.isEmpty()) {
++        containment->setWallpaperPlugin(wallpaperPlugin);
++    }
++    requestConfigSync();
++}
++
+ void ShellCorona::createWaitingPanels()
+ {
+     m_waitingPanels.removeAll(nullptr);

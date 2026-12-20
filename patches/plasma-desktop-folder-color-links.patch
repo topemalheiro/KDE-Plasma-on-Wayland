@@ -65,7 +65,7 @@
 +    return targets;
 +}
 +
- void FolderModel::openContextMenu(QQuickItem *visualParent, Qt::KeyboardModifiers modifiers)
+ void FolderModel::openContextMenu(QQuickItem *visualParent, Qt::KeyboardModifiers modifiers, bool openAtPointer)
  {
      Q_UNUSED(modifiers)
 @@ -2121,6 +2161,57 @@

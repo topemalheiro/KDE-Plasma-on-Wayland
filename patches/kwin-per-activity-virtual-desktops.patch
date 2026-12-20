@@ -1,0 +1,908 @@
+--- a/src/activities.h	2026-12-01 07:43:07.000000000 +0000
++++ b/src/activities.h	2026-12-20 10:57:46.415566493 +0000
+@@ -53,6 +53,9 @@
+     QStringList all() const;
+     const QString &current() const;
+     const QString &previous() const;
++    QString baseActivityId() const;
++    void createNextActivity();
++    void removeActivity(const QString &activity);
+ 
+     static QString nullUuid();
+ 
+@@ -97,6 +100,7 @@
+     KActivities::Controller *m_controller;
+     std::unordered_map<QString, std::unordered_map<QString, QString>> m_lastVirtualDesktop;
+     KSharedConfig::Ptr m_config;
++    bool m_creatingActivity = false;
+ };
+ 
+ inline QStringList Activities::all() const
+--- a/src/activities.cpp	2026-12-01 07:43:07.000000000 +0000
++++ b/src/activities.cpp	2026-12-20 10:57:46.415660749 +0000
+@@ -19,7 +19,9 @@
+ // Qt
+ #include <QDBusInterface>
+ #include <QDBusPendingCall>
++#include <PlasmaActivities/Info>
+ #include <QFutureWatcher>
++#include <QSet>
+ #include <QtConcurrentRun>
+ 
+ namespace KWin
+@@ -107,6 +109,60 @@
+     m_controller->setCurrentActivity(activity);
+ }
+ 
++QString Activities::baseActivityId() const
++{
++    const QStringList activities = m_controller->activities();
++    if (activities.isEmpty()) {
++        return {};
++    }
++    for (const QString &id : activities) {
++        const KActivities::Info info(id);
++        if (info.name() == QLatin1String("Base")) {
++            return id;
++        }
++    }
++    return activities.first();
++}
++
++void Activities::createNextActivity()
++{
++    if (m_creatingActivity) {
++        return;
++    }
++    const QStringList activities = m_controller->activities();
++    QSet<QString> existingNames;
++    for (const QString &id : activities) {
++        const KActivities::Info info(id);
++        existingNames.insert(info.name());
++    }
++    int number = 2;
++    QString name;
++    do {
++        name = QStringLiteral("Activity %1").arg(number++);
++    } while (existingNames.contains(name));
++
++    m_creatingActivity = true;
++    auto *watcher = new QFutureWatcher<QString>(this);
++    connect(watcher, &QFutureWatcher<QString>::finished, this, [this, watcher]() {
++        m_creatingActivity = false;
++        const QString newId = watcher->result();
++        watcher->deleteLater();
++        if (!newId.isEmpty() && newId != nullUuid()) {
++            VirtualDesktopManager::self()->registerActivitySlot(newId);
++            m_controller->setCurrentActivity(newId);
++        }
++    });
++    watcher->setFuture(m_controller->addActivity(name));
++}
++
++void Activities::removeActivity(const QString &activity)
++{
++    if (activity.isEmpty() || activity == nullUuid()) {
++        return;
++    }
++    m_controller->removeActivity(activity);
++}
++
+ void Activities::notifyCurrentDesktopChanged(VirtualDesktop *desktop, LogicalOutput *output)
+ {
+     m_lastVirtualDesktop[m_current][output->uuid()] = desktop->id();
+@@ -123,20 +179,7 @@
+     m_previous = m_current;
+     m_current = newActivity;
+ 
+-    const auto it = m_lastVirtualDesktop.find(m_current);
+-    if (it != m_lastVirtualDesktop.end()) {
+-        const auto &outputDesktops = it->second;
+-        const auto outputs = workspace()->outputs();
+-        for (LogicalOutput *output : outputs) {
+-            const auto outputDesktopIt = outputDesktops.find(output->uuid());
+-            if (outputDesktopIt != outputDesktops.end()) {
+-                VirtualDesktop *desktop = VirtualDesktopManager::self()->desktopForId(outputDesktopIt->second);
+-                if (desktop) {
+-                    VirtualDesktopManager::self()->setCurrent(desktop, output);
+-                }
+-            }
+-        }
+-    }
++    VirtualDesktopManager::self()->setCurrentActivity(newActivity);
+ 
+     Q_EMIT currentChanged(newActivity);
+ }
+@@ -156,6 +199,7 @@
+ 
+     m_lastVirtualDesktop.erase(activity);
+     m_config->group("Activities").group("PerOutputLastVirtualDesktop").deleteGroup(activity);
++    VirtualDesktopManager::self()->removeActivityState(activity);
+ }
+ 
+ void Activities::toggleWindowOnActivity(Window *window, const QString &activity, bool dont_activate)
+--- a/src/virtualdesktops.h	2026-12-01 07:43:07.000000000 +0000
++++ b/src/virtualdesktops.h	2026-12-20 10:57:46.415873345 +0000
+@@ -308,6 +308,9 @@
+     VirtualDesktop *previous(VirtualDesktop *desktop = nullptr, bool wrap = true) const;
+ 
+     void initShortcuts();
++    void setCurrentActivity(const QString &activityId);
++    void removeActivityState(const QString &activityId);
++    void registerActivitySlot(const QString &activityId);
+ 
+     /**
+      * @returns all currently managed VirtualDesktops
+@@ -464,6 +467,17 @@
+     void desktopMoved(KWin::VirtualDesktop *desktop, int position);
+ 
+     /**
++     * Emitted when switching activities swaps the active virtual desktop list
++     * without destroying the previous activity's desktops or removing windows from them.
++     */
++    void activityDesktopsSwapped(const QList<KWin::VirtualDesktop *> &oldDesktops, const QList<KWin::VirtualDesktop *> &newDesktops);
++
++    /**
++     * Emitted when a removed activity's virtual desktop is about to be destroyed.
++     */
++    void activityDesktopDestroyed(KWin::VirtualDesktop *desktop);
++
++    /**
+      * Signal emitted whenever the current desktop changes.
+      * @param previousDesktop The virtual desktop changed from
+      * @param newDesktop The virtual desktop changed to
+@@ -510,6 +524,11 @@
+      * DO NOT CALL DIRECTLY! ONLY TO BE USED FROM AN ACTION!
+      */
+     void slotSwitchTo();
++    void slotSwitchToActivity();
++    void slotCreateActivity();
++    void slotRemoveCurrentActivity();
++    void slotCreateDesktop();
++    void slotRemoveCurrentDesktop();
+ 
+     /**
+      * Slot for switch to next desktop action.
+@@ -586,12 +605,30 @@
+      */
+     QAction *addAction(const QString &name, const QString &label, const QKeySequence &key, void (VirtualDesktopManager::*slot)());
+ 
++    struct ActivityDesktopState
++    {
++        QList<VirtualDesktop *> desktops;
++        QHash<LogicalOutput *, VirtualDesktop *> currentDesktops;
++        quint32 rows = 1;
++        bool loaded = false;
++    };
++
++    static QString activityDesktopGroupName(const QString &activityId);
++    ActivityDesktopState loadActivityState(const QString &activityId);
++    void saveDesktopsToGroup(KConfigGroup &group, const QList<VirtualDesktop *> &desktops, uint rows) const;
++    void saveActivityState(const QString &activityId, const ActivityDesktopState &state);
++    void syncActivitySlots();
++    void saveActivitySlots();
+     VirtualDesktop *initCurrentDesktopForOutput(LogicalOutput *output);
+     VirtualDesktop *initialDesktopForNewOutput(LogicalOutput *output) const;
+ 
+     QList<VirtualDesktop *> m_desktops;
+     QHash<LogicalOutput *, VirtualDesktop *> m_currentDesktops;
+     quint32 m_rows = 2;
++    QString m_currentActivityId;
++    QHash<QString, ActivityDesktopState> m_activityStates;
++    QStringList m_activitySlots;
++    bool m_activitySlotsLoaded = false;
+     bool m_navigationWrapsAround;
+     bool m_perOutputVirtualDesktops = false;
+     VirtualDesktopGrid m_grid;
+--- a/src/virtualdesktops.cpp	2026-12-01 07:43:07.000000000 +0000
++++ b/src/virtualdesktops.cpp	2026-12-20 10:57:46.416309050 +0000
+@@ -97,6 +97,29 @@
+         m_virtualDesktopManagement->scheduleDone();
+     });
+ 
++    connect(this, &VirtualDesktopManager::activityDesktopsSwapped, m_virtualDesktopManagement,
++            [this, createPlasmaVirtualDesktop](const QList<VirtualDesktop *> &oldDesktops, const QList<VirtualDesktop *> &newDesktops) {
++                for (VirtualDesktop *desktop : oldDesktops) {
++                    m_virtualDesktopManagement->removeDesktop(desktop->id());
++                }
++                for (VirtualDesktop *desktop : newDesktops) {
++                    createPlasmaVirtualDesktop(desktop);
++                }
++                const auto outputs = workspace()->outputs();
++                for (LogicalOutput *output : outputs) {
++                    if (VirtualDesktop *desktop = currentDesktop(output)) {
++                        if (PlasmaVirtualDesktopInterface *pvd = m_virtualDesktopManagement->desktop(desktop->id())) {
++                            pvd->enterOutput(output->name());
++                        }
++                    }
++                }
++                if (VirtualDesktop *activeDesktop = currentDesktop(workspace()->activeOutput())) {
++                    updateLegacyPlasmaVirtualDesktops(activeDesktop);
++                }
++                m_virtualDesktopManagement->setRows(rows());
++                m_virtualDesktopManagement->scheduleDone();
++            });
++
+     // create a new desktop when the client asks to
+     connect(m_virtualDesktopManagement, &PlasmaVirtualDesktopManagementInterface::desktopCreateRequested, this, [this](const QString &name, quint32 position) {
+         createVirtualDesktop(position, name);
+@@ -132,10 +155,15 @@
+ 
+     connect(workspace(), &Workspace::outputAdded, this, initNewOutput);
+     connect(workspace(), &Workspace::outputRemoved, this, [this](LogicalOutput *output) {
+-        VirtualDesktop *desktop = currentDesktop(output);
+-        PlasmaVirtualDesktopInterface *pvd = m_virtualDesktopManagement->desktop(desktop->id());
+-        pvd->leaveOutput(output->name());
++        if (VirtualDesktop *desktop = currentDesktop(output)) {
++            if (PlasmaVirtualDesktopInterface *pvd = m_virtualDesktopManagement->desktop(desktop->id())) {
++                pvd->leaveOutput(output->name());
++            }
++        }
+         m_currentDesktops.remove(output);
++        for (auto &state : m_activityStates) {
++            state.currentDesktops.remove(output);
++        }
+     });
+ 
+     std::for_each(m_desktops.constBegin(), m_desktops.constEnd(), createPlasmaVirtualDesktop);
+@@ -464,7 +492,14 @@
+     vd->setId(generateDesktopId());
+     vd->setName(desktopName);
+ 
+-    connect(vd, &VirtualDesktop::nameChanged, this, &VirtualDesktopManager::save);
++    const QString ownerActivityId = m_currentActivityId;
++    connect(vd, &VirtualDesktop::nameChanged, this, [this, ownerActivityId]() {
++        if (m_currentActivityId == ownerActivityId) {
++            save();
++        } else if (m_activityStates.contains(ownerActivityId)) {
++            saveActivityState(ownerActivityId, m_activityStates.value(ownerActivityId));
++        }
++    });
+ 
+     m_desktops.insert(position, vd);
+ 
+@@ -636,7 +671,14 @@
+             }
+             m_desktops << vd;
+             newDesktops << vd;
+-            connect(vd, &VirtualDesktop::nameChanged, this, &VirtualDesktopManager::save);
++            const QString ownerActivityId = m_currentActivityId;
++            connect(vd, &VirtualDesktop::nameChanged, this, [this, ownerActivityId]() {
++                if (m_currentActivityId == ownerActivityId) {
++                    save();
++                } else if (m_activityStates.contains(ownerActivityId)) {
++                    saveActivityState(ownerActivityId, m_activityStates.value(ownerActivityId));
++                }
++            });
+         }
+     }
+ 
+@@ -715,23 +757,20 @@
+     s_loadingDesktopSettings = false;
+ }
+ 
+-void VirtualDesktopManager::save()
++QString VirtualDesktopManager::activityDesktopGroupName(const QString &activityId)
+ {
+-    if (s_loadingDesktopSettings) {
+-        return;
+-    }
+-    if (!m_config) {
+-        return;
+-    }
+-    KConfigGroup group(m_config, QStringLiteral("Desktops"));
++    return QStringLiteral("Desktops-%1").arg(activityId);
++}
+ 
+-    for (int i = count() + 1; group.hasKey(QStringLiteral("Id_%1").arg(i)); i++) {
++void VirtualDesktopManager::saveDesktopsToGroup(KConfigGroup &group, const QList<VirtualDesktop *> &desktops, uint rows) const
++{
++    for (int i = desktops.count() + 1; group.hasKey(QStringLiteral("Id_%1").arg(i)); i++) {
+         group.deleteEntry(QStringLiteral("Id_%1").arg(i));
+         group.deleteEntry(QStringLiteral("Name_%1").arg(i));
+     }
+ 
+-    group.writeEntry("Number", count());
+-    for (VirtualDesktop *desktop : std::as_const(m_desktops)) {
++    group.writeEntry("Number", desktops.count());
++    for (VirtualDesktop *desktop : desktops) {
+         const uint position = desktop->x11DesktopNumber();
+ 
+         QString s = desktop->name();
+@@ -743,7 +782,7 @@
+         if (s != defaultvalue) {
+             group.writeEntry(QStringLiteral("Name_%1").arg(position), s);
+         } else {
+-            QString currentvalue = group.readEntry(QStringLiteral("Name_%1").arg(position), QString());
++            const QString currentvalue = group.readEntry(QStringLiteral("Name_%1").arg(position), QString());
+             if (currentvalue != defaultvalue) {
+                 group.deleteEntry(QStringLiteral("Name_%1").arg(position));
+             }
+@@ -751,12 +790,297 @@
+         group.writeEntry(QStringLiteral("Id_%1").arg(position), desktop->id());
+     }
+ 
+-    group.writeEntry("Rows", m_rows);
++    group.writeEntry("Rows", rows);
++}
++
++void VirtualDesktopManager::saveActivityState(const QString &activityId, const ActivityDesktopState &state)
++{
++    if (s_loadingDesktopSettings || !m_config || activityId.isEmpty()) {
++        return;
++    }
++    KConfigGroup group(m_config, activityDesktopGroupName(activityId));
++    saveDesktopsToGroup(group, state.desktops, state.rows);
++    group.sync();
++}
++
++VirtualDesktopManager::ActivityDesktopState VirtualDesktopManager::loadActivityState(const QString &activityId)
++{
++    ActivityDesktopState state;
++    state.loaded = true;
++
++    KConfigGroup group;
++    if (m_config) {
++        group = KConfigGroup(m_config, activityDesktopGroupName(activityId));
++    }
++
++    const auto connectNameSave = [this, activityId](VirtualDesktop *vd) {
++        connect(vd, &VirtualDesktop::nameChanged, this, [this, activityId]() {
++            if (m_currentActivityId == activityId) {
++                save();
++            } else if (m_activityStates.contains(activityId)) {
++                saveActivityState(activityId, m_activityStates.value(activityId));
++            }
++        });
++    };
++
++    bool createdFresh = false;
++    if (group.isValid() && group.exists()) {
++        const int n = std::clamp(group.readEntry("Number", 1), 1, static_cast<int>(VirtualDesktopManager::maximum()));
++        for (int i = 1; i <= n; ++i) {
++            auto *vd = new VirtualDesktop(this);
++            vd->setX11DesktopNumber(i);
++            vd->setName(group.readEntry(QStringLiteral("Name_%1").arg(i), defaultName(i)));
++            const QString sId = group.readEntry(QStringLiteral("Id_%1").arg(i), QString());
++            vd->setId(sId.isEmpty() ? generateDesktopId() : sId);
++            connectNameSave(vd);
++            state.desktops.append(vd);
++        }
++        state.rows = std::clamp(group.readEntry<int>("Rows", 1), 1, n);
++    } else {
++        // Every newly created activity starts with exactly 1 virtual desktop.
++        auto *vd = new VirtualDesktop(this);
++        vd->setX11DesktopNumber(1);
++        vd->setName(defaultName(1));
++        vd->setId(generateDesktopId());
++        connectNameSave(vd);
++        state.desktops.append(vd);
++        state.rows = 1;
++        createdFresh = true;
++    }
++
++    const auto outputs = workspace()->outputs();
++    for (LogicalOutput *output : outputs) {
++        VirtualDesktop *chosen = state.desktops.first();
++#if KWIN_BUILD_ACTIVITIES
++        if (workspace()->activities()) {
++            if (const auto lastId = workspace()->activities()->findLastDesktopForOutput(output)) {
++                for (VirtualDesktop *vd : std::as_const(state.desktops)) {
++                    if (vd->id() == lastId.value()) {
++                        chosen = vd;
++                        break;
++                    }
++                }
++            }
++        }
++#endif
++        state.currentDesktops[output] = chosen;
++    }
++
++    if (createdFresh && m_config) {
++        saveActivityState(activityId, state);
++    }
++
++    return state;
++}
++
++void VirtualDesktopManager::setCurrentActivity(const QString &activityId)
++{
++#if KWIN_BUILD_ACTIVITIES
++    if (activityId.isEmpty() || activityId == m_currentActivityId) {
++        return;
++    }
++
++    const QString baseId = workspace()->activities() ? workspace()->activities()->baseActivityId() : QString();
++
++    if (m_currentActivityId.isEmpty()) {
++        const QString groupName = activityDesktopGroupName(activityId);
++        const QStringList allGroups = m_config ? m_config->groupList() : QStringList();
++        const bool hasOwnGroup = allGroups.contains(groupName);
++        const bool hasAnyActivityGroup = std::any_of(allGroups.cbegin(), allGroups.cend(), [](const QString &g) {
++            return g.startsWith(QLatin1StringView("Desktops-"));
++        });
++
++        if (!hasOwnGroup && (!hasAnyActivityGroup || activityId == baseId)) {
++            m_currentActivityId = activityId;
++            save();
++            return;
++        }
++        if (hasOwnGroup) {
++            KConfigGroup group(m_config, groupName);
++            const int n = group.readEntry("Number", 1);
++            bool matches = (n == m_desktops.count());
++            for (int i = 1; matches && i <= n; ++i) {
++                if (m_desktops.at(i - 1)->id() != group.readEntry(QStringLiteral("Id_%1").arg(i), QString())) {
++                    matches = false;
++                }
++            }
++            if (matches) {
++                m_currentActivityId = activityId;
++                return;
++            }
++        }
++
++        if (!baseId.isEmpty() && baseId != activityId && !m_activityStates.contains(baseId)) {
++            m_activityStates.insert(baseId, ActivityDesktopState{m_desktops, m_currentDesktops, m_rows, true});
++        } else {
++            m_activityStates.insert(QString(), ActivityDesktopState{m_desktops, m_currentDesktops, m_rows, true});
++        }
++    } else {
++        m_activityStates[m_currentActivityId] = ActivityDesktopState{m_desktops, m_currentDesktops, m_rows, true};
++    }
++
++    ActivityDesktopState newState;
++    auto stateIt = m_activityStates.find(activityId);
++    if (stateIt != m_activityStates.end() && stateIt.value().loaded && !stateIt.value().desktops.isEmpty()) {
++        newState = stateIt.value();
++    } else {
++        newState = loadActivityState(activityId);
++        m_activityStates.insert(activityId, newState);
++    }
++
++    // Ensure every current output points at a valid desktop in the target activity.
++    const auto outputs = workspace()->outputs();
++    for (LogicalOutput *output : outputs) {
++        VirtualDesktop *current = newState.currentDesktops.value(output, nullptr);
++        if (!current || !newState.desktops.contains(current)) {
++            newState.currentDesktops[output] = newState.desktops.first();
++        }
++    }
++    m_activityStates[activityId] = newState;
++
++    const QList<VirtualDesktop *> oldDesktops = m_desktops;
++    const QHash<LogicalOutput *, VirtualDesktop *> oldCurrentDesktops = m_currentDesktops;
++    const uint oldCount = oldDesktops.count();
++
++    m_currentActivityId = activityId;
++    m_desktops = newState.desktops;
++    m_currentDesktops = newState.currentDesktops;
++    m_rows = newState.rows;
++
++    updateLayout();
++    Q_EMIT activityDesktopsSwapped(oldDesktops, m_desktops);
++
++    for (LogicalOutput *output : outputs) {
++        VirtualDesktop *oldDesktop = oldCurrentDesktops.value(output, nullptr);
++        VirtualDesktop *newDesktop = m_currentDesktops.value(output, nullptr);
++        if (newDesktop && oldDesktop != newDesktop) {
++            Q_EMIT currentChanged(oldDesktop, newDesktop, output);
++        }
++    }
++
++    if (oldCount != static_cast<uint>(m_desktops.count())) {
++        Q_EMIT countChanged(oldCount, m_desktops.count());
++    }
++#else
++    Q_UNUSED(activityId)
++#endif
++}
++
++void VirtualDesktopManager::removeActivityState(const QString &activityId)
++{
++    if (activityId.isEmpty()) {
++        return;
++    }
++    if (m_config) {
++        m_config->deleteGroup(activityDesktopGroupName(activityId));
++        m_config->sync();
++    }
++    if (m_activitySlots.removeAll(activityId) > 0) {
++        saveActivitySlots();
++    }
++    if (m_currentActivityId == activityId) {
++        return;
++    }
++    auto it = m_activityStates.find(activityId);
++    if (it == m_activityStates.end()) {
++        return;
++    }
++    const QList<VirtualDesktop *> desktopsToDelete = it.value().desktops;
++    m_activityStates.erase(it);
++    for (VirtualDesktop *vd : desktopsToDelete) {
++        Q_EMIT activityDesktopDestroyed(vd);
++        vd->deleteLater();
++    }
++}
+ 
+-    // Save to disk
++void VirtualDesktopManager::saveActivitySlots()
++{
++    if (!m_config) {
++        return;
++    }
++    KConfigGroup group(m_config, QStringLiteral("ActivitySlots"));
++    group.writeEntry("Slots", m_activitySlots);
+     group.sync();
+ }
+ 
++void VirtualDesktopManager::syncActivitySlots()
++{
++#if KWIN_BUILD_ACTIVITIES
++    if (!workspace()->activities()) {
++        return;
++    }
++    if (!m_activitySlotsLoaded && m_config) {
++        KConfigGroup group(m_config, QStringLiteral("ActivitySlots"));
++        m_activitySlots = group.readEntry("Slots", QStringList());
++        m_activitySlotsLoaded = true;
++    }
++
++    const QStringList existing = workspace()->activities()->all();
++    if (existing.isEmpty()) {
++        return;
++    }
++    const QString baseId = workspace()->activities()->baseActivityId();
++    QStringList updated;
++    if (!baseId.isEmpty() && existing.contains(baseId)) {
++        updated.append(baseId);
++    }
++    for (const QString &id : std::as_const(m_activitySlots)) {
++        if (existing.contains(id) && !updated.contains(id)) {
++            updated.append(id);
++        }
++    }
++    for (const QString &id : existing) {
++        if (!updated.contains(id)) {
++            updated.append(id);
++        }
++    }
++    if (updated != m_activitySlots) {
++        m_activitySlots = updated;
++        saveActivitySlots();
++    }
++#endif
++}
++
++void VirtualDesktopManager::registerActivitySlot(const QString &activityId)
++{
++    if (activityId.isEmpty()) {
++        return;
++    }
++    syncActivitySlots();
++    if (!m_activitySlots.contains(activityId)) {
++        m_activitySlots.append(activityId);
++        saveActivitySlots();
++    }
++}
++
++void VirtualDesktopManager::save()
++{
++    if (s_loadingDesktopSettings) {
++        return;
++    }
++    if (!m_config) {
++        return;
++    }
++
++    if (!m_currentActivityId.isEmpty()) {
++        KConfigGroup activityGroup(m_config, activityDesktopGroupName(m_currentActivityId));
++        saveDesktopsToGroup(activityGroup, m_desktops, m_rows);
++    }
++
++    bool mirrorLegacy = m_currentActivityId.isEmpty();
++#if KWIN_BUILD_ACTIVITIES
++    if (!mirrorLegacy && workspace()->activities()) {
++        mirrorLegacy = (m_currentActivityId == workspace()->activities()->baseActivityId());
++    }
++#endif
++    if (mirrorLegacy) {
++        KConfigGroup group(m_config, QStringLiteral("Desktops"));
++        saveDesktopsToGroup(group, m_desktops, m_rows);
++    }
++
++    m_config->sync();
++}
++
+ QString VirtualDesktopManager::defaultName(int desktop) const
+ {
+     return i18n("Desktop %1", desktop);
+@@ -780,6 +1104,18 @@
+     KGlobalAccel::setInverseShortcutActions(rightAction, leftAction);
+     KGlobalAccel::setInverseShortcutActions(upAction, downAction);
+ 
++    // Native activity slot and virtual desktop management shortcuts (exact action names preserved).
++    constexpr uint kActivitySlotCount = 20;
++    const QString toActivity = QStringLiteral("Switch to Activity %1");
++    const KLocalizedString toActivityLabel = ki18n("Switch to Activity %1");
++    for (uint i = 1; i <= kActivitySlotCount; ++i) {
++        addAction(toActivity, toActivityLabel, i, QKeySequence(), &VirtualDesktopManager::slotSwitchToActivity);
++    }
++    addAction(QStringLiteral("Create New Activity"), i18n("Create New Activity (clone Base wallpaper & desktop)"), QKeySequence(), &VirtualDesktopManager::slotCreateActivity);
++    addAction(QStringLiteral("Remove Current Activity"), i18n("Remove Current Activity (never removes Base)"), QKeySequence(), &VirtualDesktopManager::slotRemoveCurrentActivity);
++    addAction(QStringLiteral("Create New Virtual Desktop"), i18n("Create New Virtual Desktop"), QKeySequence(), &VirtualDesktopManager::slotCreateDesktop);
++    addAction(QStringLiteral("Remove Current Virtual Desktop"), i18n("Remove Current Virtual Desktop"), QKeySequence(), &VirtualDesktopManager::slotRemoveCurrentDesktop);
++
+     // Gestures
+     // These connections decide which desktop to end on after gesture ends
+     connect(m_swipeGestureReleasedX.get(), &QAction::triggered, this, &VirtualDesktopManager::gestureReleasedX);
+@@ -978,6 +1314,73 @@
+     setCurrent(i);
+ }
+ 
++void VirtualDesktopManager::slotSwitchToActivity()
++{
++#if KWIN_BUILD_ACTIVITIES
++    QAction *act = qobject_cast<QAction *>(sender());
++    if (!act || !workspace()->activities()) {
++        return;
++    }
++    bool ok = false;
++    const uint slot = act->data().toUInt(&ok);
++    if (!ok || slot == 0) {
++        return;
++    }
++    syncActivitySlots();
++    if (slot > static_cast<uint>(m_activitySlots.size())) {
++        return;
++    }
++    workspace()->activities()->setCurrent(m_activitySlots.at(slot - 1), nullptr, nullptr);
++#endif
++}
++
++void VirtualDesktopManager::slotCreateActivity()
++{
++#if KWIN_BUILD_ACTIVITIES
++    if (workspace()->activities()) {
++        workspace()->activities()->createNextActivity();
++    }
++#endif
++}
++
++void VirtualDesktopManager::slotRemoveCurrentActivity()
++{
++#if KWIN_BUILD_ACTIVITIES
++    Activities *activities = workspace()->activities();
++    if (!activities) {
++        return;
++    }
++    const QStringList all = activities->all();
++    if (all.size() <= 1) {
++        return;
++    }
++    const QString cur = activities->current();
++    const QString baseId = activities->baseActivityId();
++    if (cur.isEmpty() || cur == baseId) {
++        return;
++    }
++    const QString target = (!baseId.isEmpty() && all.contains(baseId))
++        ? baseId
++        : (all.first() == cur ? all.at(1) : all.first());
++    activities->setCurrent(target, nullptr, nullptr);
++    activities->removeActivity(cur);
++#endif
++}
++
++void VirtualDesktopManager::slotCreateDesktop()
++{
++    createVirtualDesktop(count(), QString());
++}
++
++void VirtualDesktopManager::slotRemoveCurrentDesktop()
++{
++    if (count() > 1) {
++        if (VirtualDesktop *desktop = currentDesktop()) {
++            removeVirtualDesktop(desktop);
++        }
++    }
++}
++
+ void VirtualDesktopManager::setNavigationWrappingAround(bool enabled)
+ {
+     if (enabled == m_navigationWrapsAround) {
+--- a/src/dbusinterface.cpp	2026-12-01 07:43:07.000000000 +0000
++++ b/src/dbusinterface.cpp	2026-12-20 10:57:46.416679534 +0000
+@@ -31,6 +31,8 @@
+ 
+ // Qt
+ #include <QDBusConnection>
++#include <QSet>
++#include <memory>
+ #include <QOpenGLContext>
+ 
+ namespace KWin
+@@ -327,30 +329,39 @@
+ 
+     connect(m_manager, &VirtualDesktopManager::rowsChanged, this, &VirtualDesktopManagerDBusInterface::rowsChanged);
+ 
+-    const QList<VirtualDesktop *> allDesks = m_manager->desktops();
+-    for (auto *vd : allDesks) {
+-        connect(vd, &VirtualDesktop::x11DesktopNumberChanged, this, [this, vd]() {
+-            DBusDesktopDataStruct data{.position = vd->x11DesktopNumber() - 1, .id = vd->id(), .name = vd->name()};
+-            Q_EMIT desktopDataChanged(vd->id(), data);
+-            Q_EMIT desktopsChanged(desktops());
+-        });
+-        connect(vd, &VirtualDesktop::nameChanged, this, [this, vd]() {
+-            DBusDesktopDataStruct data{.position = vd->x11DesktopNumber() - 1, .id = vd->id(), .name = vd->name()};
+-            Q_EMIT desktopDataChanged(vd->id(), data);
+-            Q_EMIT desktopsChanged(desktops());
++    auto connectedDesktops = std::make_shared<QSet<VirtualDesktop *>>();
++    auto connectDesktopSignals = [this, connectedDesktops](VirtualDesktop *vd) {
++        if (!vd || connectedDesktops->contains(vd)) {
++            return;
++        }
++        connectedDesktops->insert(vd);
++        connect(vd, &QObject::destroyed, this, [connectedDesktops, vd]() {
++            connectedDesktops->remove(vd);
+         });
+-    }
+-    connect(m_manager, &VirtualDesktopManager::desktopAdded, this, [this](VirtualDesktop *vd) {
+         connect(vd, &VirtualDesktop::x11DesktopNumberChanged, this, [this, vd]() {
++            if (!m_manager->desktops().contains(vd)) {
++                return;
++            }
+             DBusDesktopDataStruct data{.position = vd->x11DesktopNumber() - 1, .id = vd->id(), .name = vd->name()};
+             Q_EMIT desktopDataChanged(vd->id(), data);
+             Q_EMIT desktopsChanged(desktops());
+         });
+         connect(vd, &VirtualDesktop::nameChanged, this, [this, vd]() {
++            if (!m_manager->desktops().contains(vd)) {
++                return;
++            }
+             DBusDesktopDataStruct data{.position = vd->x11DesktopNumber() - 1, .id = vd->id(), .name = vd->name()};
+             Q_EMIT desktopDataChanged(vd->id(), data);
+             Q_EMIT desktopsChanged(desktops());
+         });
++    };
++
++    const QList<VirtualDesktop *> allDesks = m_manager->desktops();
++    for (auto *vd : allDesks) {
++        connectDesktopSignals(vd);
++    }
++    connect(m_manager, &VirtualDesktopManager::desktopAdded, this, [this, connectDesktopSignals](VirtualDesktop *vd) {
++        connectDesktopSignals(vd);
+         DBusDesktopDataStruct data{.position = vd->x11DesktopNumber() - 1, .id = vd->id(), .name = vd->name()};
+         Q_EMIT desktopCreated(vd->id(), data);
+         Q_EMIT desktopsChanged(desktops());
+@@ -359,6 +370,18 @@
+         Q_EMIT desktopRemoved(vd->id());
+         Q_EMIT desktopsChanged(desktops());
+     });
++    connect(m_manager, &VirtualDesktopManager::activityDesktopsSwapped, this,
++            [this, connectDesktopSignals](const QList<VirtualDesktop *> &oldDesktops, const QList<VirtualDesktop *> &newDesktops) {
++                for (VirtualDesktop *vd : oldDesktops) {
++                    Q_EMIT desktopRemoved(vd->id());
++                }
++                for (VirtualDesktop *vd : newDesktops) {
++                    connectDesktopSignals(vd);
++                    DBusDesktopDataStruct data{.position = vd->x11DesktopNumber() - 1, .id = vd->id(), .name = vd->name()};
++                    Q_EMIT desktopCreated(vd->id(), data);
++                }
++                Q_EMIT desktopsChanged(desktops());
++            });
+ }
+ 
+ uint VirtualDesktopManagerDBusInterface::count() const
+--- a/src/focuschain.cpp	2026-12-01 07:43:07.000000000 +0000
++++ b/src/focuschain.cpp	2026-12-20 10:57:46.416708674 +0000
+@@ -26,7 +26,9 @@
+ 
+ void FocusChain::addDesktop(VirtualDesktop *desktop)
+ {
+-    m_desktopFocusChains.insert(desktop, Chain());
++    if (!m_desktopFocusChains.contains(desktop)) {
++        m_desktopFocusChains.insert(desktop, Chain());
++    }
+ }
+ 
+ void FocusChain::removeDesktop(VirtualDesktop *desktop)
+--- a/src/tiles/tilemanager.cpp	2026-12-01 07:43:07.000000000 +0000
++++ b/src/tiles/tilemanager.cpp	2026-12-20 10:57:46.416737276 +0000
+@@ -88,6 +88,21 @@
+         delete m_rootTiles.take(desk);
+         delete m_quickRootTiles.take(desk);
+     });
++    connect(VirtualDesktopManager::self(), &VirtualDesktopManager::activityDesktopsSwapped,
++            this, [this, addDesktop](const QList<VirtualDesktop *> &, const QList<VirtualDesktop *> &newDesktops) {
++        for (VirtualDesktop *desk : newDesktops) {
++            if (!m_rootTiles.contains(desk)) {
++                addDesktop(desk);
++            }
++        }
++        Q_EMIT rootTileChanged(rootTile());
++        Q_EMIT modelChanged(model());
++    });
++    connect(VirtualDesktopManager::self(), &VirtualDesktopManager::activityDesktopDestroyed,
++            this, [this](VirtualDesktop *desk) {
++        delete m_rootTiles.take(desk);
++        delete m_quickRootTiles.take(desk);
++    });
+     connect(VirtualDesktopManager::self(), &VirtualDesktopManager::currentChanged,
+             this, [this](VirtualDesktop *oldDesk, VirtualDesktop *newDesk, LogicalOutput *output) {
+         if (output != m_output) {
+--- a/src/scripting/virtualdesktopmodel.cpp	2026-12-01 07:43:07.000000000 +0000
++++ b/src/scripting/virtualdesktopmodel.cpp	2026-12-20 10:57:46.416761580 +0000
+@@ -21,6 +21,12 @@
+             this, &VirtualDesktopModel::handleVirtualDesktopRemoved);
+     connect(manager, &VirtualDesktopManager::desktopMoved,
+             this, &VirtualDesktopModel::handleVirtualDesktopMoved);
++    connect(manager, &VirtualDesktopManager::activityDesktopsSwapped,
++            this, [this](const QList<VirtualDesktop *> &, const QList<VirtualDesktop *> &newDesktops) {
++                beginResetModel();
++                m_virtualDesktops = newDesktops;
++                endResetModel();
++            });
+ 
+     m_virtualDesktops = manager->desktops();
+ }
+--- a/src/scripting/workspace_wrapper.cpp	2026-12-01 07:43:07.000000000 +0000
++++ b/src/scripting/workspace_wrapper.cpp	2026-12-20 10:57:46.416795751 +0000
+@@ -42,6 +42,7 @@
+     connect(vds, &VirtualDesktopManager::desktopAdded, this, &WorkspaceWrapper::desktopsChanged);
+     connect(vds, &VirtualDesktopManager::desktopRemoved, this, &WorkspaceWrapper::desktopsChanged);
+     connect(vds, &VirtualDesktopManager::desktopMoved, this, &WorkspaceWrapper::desktopsChanged);
++    connect(vds, &VirtualDesktopManager::activityDesktopsSwapped, this, &WorkspaceWrapper::desktopsChanged);
+     connect(vds, &VirtualDesktopManager::layoutChanged, this, &WorkspaceWrapper::desktopLayoutChanged);
+     connect(vds, &VirtualDesktopManager::currentChanged, this, &WorkspaceWrapper::currentDesktopChanged);
+     connect(vds, &VirtualDesktopManager::navigationWrappingAroundChanged, this, &WorkspaceWrapper::virtualDesktopNavigationWrapsAroundChanged);
+--- a/src/workspace.cpp	2026-12-01 07:43:07.000000000 +0000
++++ b/src/workspace.cpp	2026-12-20 10:57:46.416945115 +0000
+@@ -211,6 +211,13 @@
+     VirtualDesktopManager *vds = VirtualDesktopManager::self();
+     connect(vds, &VirtualDesktopManager::desktopAdded, this, &Workspace::slotDesktopAdded);
+     connect(vds, &VirtualDesktopManager::desktopRemoved, this, &Workspace::slotDesktopRemoved);
++    connect(vds, &VirtualDesktopManager::activityDesktopsSwapped, this, [this](const QList<VirtualDesktop *> &, const QList<VirtualDesktop *> &newDesktops) {
++        for (VirtualDesktop *desktop : newDesktops) {
++            m_focusChain->addDesktop(desktop);
++        }
++        rearrange();
++    });
++    connect(vds, &VirtualDesktopManager::activityDesktopDestroyed, m_focusChain.get(), &FocusChain::removeDesktop);
+     connect(vds, &VirtualDesktopManager::currentChanged, this, &Workspace::slotCurrentDesktopChanged);
+     connect(vds, &VirtualDesktopManager::currentChanging, this, &Workspace::slotCurrentDesktopChanging);
+     connect(vds, &VirtualDesktopManager::currentChangingCancelled, this, &Workspace::slotCurrentDesktopChangingCancelled);
+--- a/src/window.cpp	2026-12-01 07:43:07.000000000 +0000
++++ b/src/window.cpp	2026-12-20 10:57:46.417172550 +0000
+@@ -8,6 +8,7 @@
+     SPDX-License-Identifier: GPL-2.0-or-later
+ */
+ #include "window.h"
++#include <algorithm>
+ #include "effect/globals.h"
+ #include "utils/common.h"
+ 
+@@ -798,7 +799,22 @@
+ 
+ bool Window::isOnDesktop(VirtualDesktop *desktop) const
+ {
+-    return isOnAllDesktops() || desktops().contains(desktop);
++    if (isOnAllDesktops() || desktops().contains(desktop)) {
++        return true;
++    }
++#if KWIN_BUILD_ACTIVITIES
++    if (isOnAllActivities() && !isDesktop() && desktop) {
++        const auto currentActivityDesktops = VirtualDesktopManager::self()->desktops();
++        const auto windowDesktops = desktops();
++        const bool hasAnyInCurrentActivity = std::any_of(windowDesktops.cbegin(), windowDesktops.cend(), [&currentActivityDesktops](VirtualDesktop *vd) {
++            return currentActivityDesktops.contains(vd);
++        });
++        if (!hasAnyInCurrentActivity) {
++            return true;
++        }
++    }
++#endif
++    return false;
+ }
+ 
+ bool Window::isOnCurrentDesktop() const

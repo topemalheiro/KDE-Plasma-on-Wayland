@@ -1,0 +1,17 @@
+{
+    "KPackageStructure": "KWin/Script",
+    "KPlugin": {
+        "Authors": [
+            {
+                "Email": "",
+                "Name": "Custom"
+            }
+        ],
+        "Id": "activity-slots",
+        "License": "MIT",
+        "Name": "Activity Slot Shortcuts",
+        "Description": "Registers fixed Switch to Activity 1-20, Create New Activity, and Remove Current Activity shortcuts in Window Management without needing activities created first.",
+        "Version": "1.0"
+    },
+    "X-Plasma-API": "javascript"
+}

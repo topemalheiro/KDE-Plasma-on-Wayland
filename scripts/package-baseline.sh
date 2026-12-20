@@ -78,6 +78,8 @@ KDE_POST_REPAIR_BASELINE_SYSTEM_SERVICES=(
 KDE_POST_REPAIR_PATCHED_PLASMA_PACKAGES=(
     libplasma
     plasma-desktop
+    plasma-workspace
+    kwin
 )
 
 KDE_POST_REPAIR_VOXTYPE_PACKAGES=(
@@ -93,8 +95,10 @@ KDE_POST_REPAIR_VOXTYPE_PACKAGES=(
 
 KDE_POST_REPAIR_DISPLAY_MANAGER_PACKAGE="plasma-login-manager"
 KDE_POST_REPAIR_DISPLAY_MANAGER_SERVICE="plasma-login-manager.service"
-KDE_POST_REPAIR_PLASMA_SOURCE_VERSION="6.7.3-1"
-KDE_POST_REPAIR_PLASMA_PATCHED_VERSION="6.7.3-1.1"
+KDE_POST_REPAIR_PLASMA_SOURCE_VERSION="6.8.4-1"
+KDE_POST_REPAIR_PLASMA_PATCHED_VERSION="6.8.4-1.1"
+KDE_POST_REPAIR_KWIN_SOURCE_VERSION="6.8.4-3"
+KDE_POST_REPAIR_KWIN_PATCHED_VERSION="6.8.4-3.1"
 KDE_POST_REPAIR_PLASMA_SOURCE_TAG="${KDE_POST_REPAIR_PLASMA_SOURCE_TAG:-$KDE_POST_REPAIR_PLASMA_SOURCE_VERSION}"
 KDE_POST_REPAIR_PACMAN_HOLD_START="# >>> KDE post-repair holds >>>"
 KDE_POST_REPAIR_PACMAN_HOLD_END="# <<< KDE post-repair holds <<<"
@@ -130,6 +134,13 @@ kde_post_repair_missing_packages() {
 
 kde_post_repair_plasma_version_is_supported() {
     local version="$1"
+    local package_name="${2:-}"
+
+    if [ "$package_name" = "kwin" ]; then
+        [ "$version" = "$KDE_POST_REPAIR_KWIN_SOURCE_VERSION" ] || \
+            [ "$version" = "$KDE_POST_REPAIR_KWIN_PATCHED_VERSION" ]
+        return
+    fi
 
     [ "$version" = "$KDE_POST_REPAIR_PLASMA_SOURCE_VERSION" ] || \
         [ "$version" = "$KDE_POST_REPAIR_PLASMA_PATCHED_VERSION" ]
@@ -144,8 +155,8 @@ kde_post_repair_assert_plasma_baseline() {
         if [ -z "$installed_version" ]; then
             echo "$package_name is not installed." >&2
             failed=true
-        elif ! kde_post_repair_plasma_version_is_supported "$installed_version"; then
-            echo "$package_name $installed_version does not match the managed Plasma baseline $KDE_POST_REPAIR_PLASMA_SOURCE_VERSION." >&2
+        elif ! kde_post_repair_plasma_version_is_supported "$installed_version" "$package_name"; then
+            echo "$package_name $installed_version does not match the managed Plasma 6.8.4 baseline." >&2
             failed=true
         fi
     done
@@ -168,7 +179,7 @@ options = re.search(r"(?ms)^\[options\]\n(?P<body>.*?)(?=^\[|\Z)", content)
 if not options:
     raise SystemExit(1)
 
-expected = f"{start_marker}\nIgnorePkg = libplasma plasma-desktop\n{end_marker}"
+expected = f"{start_marker}\nIgnorePkg = libplasma plasma-desktop plasma-workspace kwin\n{end_marker}"
 blocks = re.findall(
     rf"(?ms)^{re.escape(start_marker)}\n.*?^{re.escape(end_marker)}$",
     content,
@@ -194,7 +205,7 @@ import tempfile
 path = Path(sys.argv[1])
 start_marker = sys.argv[2]
 end_marker = sys.argv[3]
-block = f"{start_marker}\nIgnorePkg = libplasma plasma-desktop\n{end_marker}\n"
+block = f"{start_marker}\nIgnorePkg = libplasma plasma-desktop plasma-workspace kwin\n{end_marker}\n"
 
 content = path.read_text()
 content_without_blocks = re.sub(

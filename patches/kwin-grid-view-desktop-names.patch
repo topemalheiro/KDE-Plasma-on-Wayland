@@ -1,0 +1,48 @@
+--- a/src/plugins/overview/Main.qml	2026-12-01 07:43:07.000000000 +0000
++++ b/src/plugins/overview/Main.qml	2026-12-20 11:37:50.657950178 +0000
+@@ -752,6 +752,45 @@
+                     onActivated: effect.deactivate()
+                 }
+ 
++                Item {
++                    id: desktopNameContainer
++                    anchors.top: backgroundArea.bottom
++                    anchors.horizontalCenter: parent.horizontalCenter
++                    anchors.topMargin: Kirigami.Units.smallSpacing
++                    z: 10000
++                    width: Math.min(desktopNameLabel.implicitWidth + Kirigami.Units.largeSpacing, backgroundArea.width)
++                    height: desktopNameLabel.implicitHeight + Kirigami.Units.smallSpacing
++                    opacity: gridVal > 0 ? 1 : 0
++                    visible: gridVal > 0
++
++                    Rectangle {
++                        anchors.fill: parent
++                        radius: Kirigami.Units.cornerRadius
++                        color: Kirigami.Theme.backgroundColor
++                        opacity: 0.8
++                    }
++
++                    PC3.Label {
++                        id: desktopNameLabel
++                        anchors.centerIn: parent
++                        text: mainBackground.desktop.name
++                        color: Kirigami.Theme.textColor
++                        horizontalAlignment: Text.AlignHCenter
++                        verticalAlignment: Text.AlignVCenter
++                        elide: Text.ElideRight
++                        width: parent.width - Kirigami.Units.largeSpacing
++                        font.pointSize: Math.max(Kirigami.Theme.defaultFont.pointSize * 2.25, 20)
++                    }
++
++                    TapHandler {
++                        acceptedButtons: Qt.LeftButton
++                        onTapped: {
++                            container.KWinComponents.SceneView.currentDesktop = mainBackground.desktop;
++                            container.effect.deactivate();
++                        }
++                    }
++                }
++
+                 onCurrentChanged: {
+                     if (current) {
+                         allDesktopHeaps.currentHeap = heap;

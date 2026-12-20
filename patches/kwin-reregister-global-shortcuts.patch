@@ -1,0 +1,87 @@
+--- a/src/globalshortcuts.h	2026-12-01 07:43:07.000000000 +0000
++++ b/src/globalshortcuts.h	2026-12-20 11:19:25.273324992 +0000
+@@ -114,6 +114,12 @@
+ 
+     void cancelModiferOnlySequence();
+ 
++    /**
++     * Re-registers all KWin component global shortcuts with kglobalacceld.
++     * Recovers from shortcuts becoming inactive after resume, output, or desktop changes.
++     */
++    void reRegisterKWinShortcuts();
++
+ private:
+     void objectDeleted(QObject *object);
+     bool add(GlobalShortcut sc, DeviceType device = DeviceType::Touchpad);
+--- a/src/globalshortcuts.cpp	2026-12-01 07:43:07.000000000 +0000
++++ b/src/globalshortcuts.cpp	2026-12-20 11:19:25.273445152 +0000
+@@ -11,6 +11,7 @@
+ // config
+ #include "config-kwin.h"
+ // kwin
++#include "core/session.h"
+ #include "effect/globals.h"
+ #include "gestures.h"
+ #include "main.h"
+@@ -98,10 +99,42 @@
+     if (!m_kglobalAccel->init()) {
+         qCDebug(KWIN_CORE) << "Init of kglobalaccel failed";
+         m_kglobalAccel.reset();
++    } else if (Session *session = kwinApp()->session()) {
++        connect(session, &Session::awoke, this, &GlobalShortcutsManager::reRegisterKWinShortcuts);
++        connect(session, &Session::activeChanged, this, [this](bool active) {
++            if (active) {
++                reRegisterKWinShortcuts();
++            }
++        });
+     }
+ #endif
+ }
+ 
++void GlobalShortcutsManager::reRegisterKWinShortcuts()
++{
++#if KWIN_BUILD_GLOBALSHORTCUTS
++    if (!m_kglobalAccel) {
++        return;
++    }
++    const QStringList kwinComponentId = {
++        QStringLiteral("kwin"),
++        QString(),
++        QStringLiteral("KWin"),
++        QString(),
++    };
++    m_kglobalAccel->activateGlobalShortcutContext(QStringLiteral("kwin"), QStringLiteral("default"));
++    const QList<QStringList> actions = m_kglobalAccel->allActionsForComponent(kwinComponentId);
++    for (const QStringList &actionId : actions) {
++        if (actionId.size() != 4) {
++            continue;
++        }
++        const QSet<QKeySequence> keys = m_kglobalAccel->shortcutKeys(actionId);
++        m_kglobalAccel->setShortcutKeys(actionId, keys, KGlobalAccelD::SetPresent);
++    }
++    m_kglobalAccel->blockGlobalShortcuts(false);
++#endif
++}
++
+ void GlobalShortcutsManager::objectDeleted(QObject *object)
+ {
+     auto it = m_shortcuts.begin();
+--- a/src/input.cpp	2026-12-01 07:43:07.000000000 +0000
++++ b/src/input.cpp	2026-12-20 11:19:25.273717064 +0000
+@@ -2987,6 +2987,16 @@
+ void InputRedirection::setupWorkspace()
+ {
+     connect(workspace(), &Workspace::outputsChanged, this, &InputRedirection::updateScreens);
++    connect(workspace(), &Workspace::outputsChanged, this, [this]() {
++        if (m_shortcuts) {
++            m_shortcuts->reRegisterKWinShortcuts();
++        }
++    });
++    connect(workspace(), &Workspace::currentDesktopChanged, this, [this]() {
++        if (m_shortcuts) {
++            m_shortcuts->reRegisterKWinShortcuts();
++        }
++    });
+ 
+     m_keyboard->init();
+     m_pointer->init();

@@ -1,0 +1,40 @@
+--- a/applets/taskmanager/backend.cpp	2026-12-01 07:44:30.000000000 +0000
++++ b/applets/taskmanager/backend.cpp	2026-12-20 11:19:25.277929901 +0000
+@@ -27,6 +27,8 @@
+ #include <QAction>
+ #include <QActionGroup>
+ #include <QApplication>
++#include <QCursor>
++#include <QGuiApplication>
+ #include <QJsonArray>
+ #include <QMenu>
+ #include <QQuickItem>
+@@ -646,6 +648,28 @@
+ 
+ void Backend::dispatchActivateTaskAtIndex(int index)
+ {
++    // Prefer the taskbar on the display under the cursor so Meta+Number
++    // activates entries on the screen the user is currently pointing at.
++    if (QScreen *cursorScreen = QGuiApplication::screenAt(QCursor::pos())) {
++        for (auto *instance : std::as_const(s_instances)) {
++            if (auto *item = qobject_cast<QQuickItem *>(instance->parent())) {
++                if (item->window() && item->window()->screen() == cursorScreen) {
++                    Q_EMIT instance->activateTaskAtIndexRequested(index);
++                    return;
++                }
++            }
++        }
++        const int cursorScreenIndex = QGuiApplication::screens().indexOf(cursorScreen);
++        if (cursorScreenIndex >= 0) {
++            for (auto *instance : std::as_const(s_instances)) {
++                if (instance->m_screen == cursorScreenIndex) {
++                    Q_EMIT instance->activateTaskAtIndexRequested(index);
++                    return;
++                }
++            }
++        }
++    }
++
+     // Prefer the same priority order as the other task shortcuts:
+     // 1. Non-screen-filtered taskbar with the active task
+     // 2. Screen-filtered taskbar with the active task

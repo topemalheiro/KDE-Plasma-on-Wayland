@@ -22,6 +22,8 @@ export MAKEFLAGS="${MAKEFLAGS:--j$(nproc)}"
 
 declare -A PACKAGE_REPOS=(
     [libplasma]="https://gitlab.archlinux.org/archlinux/packaging/packages/libplasma.git"
+    [kwin]="https://gitlab.archlinux.org/archlinux/packaging/packages/kwin.git"
+    [plasma-workspace]="https://gitlab.archlinux.org/archlinux/packaging/packages/plasma-workspace.git"
     [plasma-desktop]="https://gitlab.archlinux.org/archlinux/packaging/packages/plasma-desktop.git"
 )
 
@@ -32,18 +34,35 @@ declare -A PACKAGE_REPOS=(
 # when a rebuild carried only the jumplist patch.)
 declare -A PACKAGE_PATCHES=(
     [libplasma]="plasma-framework-secondary-action.patch"
+    [kwin]="kwin-per-activity-virtual-desktops.patch
+            kwin-bottom-half-snap.patch
+            kwin-reregister-global-shortcuts.patch
+            kwin-grid-view-desktop-names.patch"
+    [plasma-workspace]="plasma-workspace-clone-activity-containments.patch
+                        plasma-workspace-sni-icon-validation.patch
+                        plasma-workspace-sync-activities.patch"
     [plasma-desktop]="plasma-desktop-jumplist-secondary-action.patch
                       plasma-desktop-folder-link-emblem.patch
                       plasma-desktop-copy-location.patch
                       plasma-desktop-folder-color-links.patch
                       plasma-desktop-symlink-target-navigation.patch
-                      plasma-desktop-symlink-name-fixup.patch"
+                      plasma-desktop-symlink-name-fixup.patch
+                      plasma-desktop-clone-activity-mappings.patch
+                      plasma-desktop-taskbar-cursor-screen.patch
+                      plasma-desktop-sync-activities.patch"
 )
 
 # "<path relative to the unpacked source>:<string that must be present>", one
 # per line. Checked after makepkg --nobuild has prepared the source.
 declare -A PACKAGE_VERIFY=(
     [libplasma]="src/declarativeimports/plasmaextracomponents/qmenuitem.h:secondaryAction"
+    [kwin]="src/virtualdesktops.h:activityDesktopsSwapped
+            src/window.cpp:tile & (QuickTileFlag::Left | QuickTileFlag::Right)
+            src/globalshortcuts.cpp:reRegisterKWinShortcuts
+            src/plugins/overview/Main.qml:desktopNameContainer"
+    [plasma-workspace]="shell/shellcorona.cpp:cloneContainmentConfigFromBase
+                        applets/systemtray/statusnotifieritemsource.cpp:availableSizes().isEmpty()
+                        shell/shellcorona.cpp:syncGeneralKeyToSiblings"
     [plasma-desktop]="applets/taskmanager/qml/ContextMenu.qml:groupJumpListActions
                       containments/desktop/package/contents/ui/FolderItemDelegate.qml:linkEmblem
                       containments/desktop/plugins/folder/foldermodel.cpp:copyLocation
@@ -51,7 +70,10 @@ declare -A PACKAGE_VERIFY=(
                       containments/desktop/plugins/folder/foldermodel.cpp:resolveDirectorySymlink
                       containments/desktop/plugins/folder/foldermodel.cpp:readIcon
                       containments/desktop/package/contents/ui/FolderItemDelegate.qml:isDesktopFileLink
-                      containments/desktop/plugins/folder/foldermodel.cpp:renameMisnamedSymlink"
+                      containments/desktop/plugins/folder/foldermodel.cpp:renameMisnamedSymlink
+                      containments/desktop/plugins/folder/screenmapper.cpp:ensureActivityCloned
+                      applets/taskmanager/backend.cpp:QGuiApplication::screenAt(QCursor::pos())
+                      containments/desktop/plugins/folder/positioner.cpp:reloadSyncedPositions"
 )
 
 declare -A BUILT_PACKAGES=()

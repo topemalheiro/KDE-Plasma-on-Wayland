@@ -4,9 +4,11 @@ Operation = Upgrade
 Type = Package
 Target = libplasma
 Target = plasma-desktop
+Target = plasma-workspace
+Target = kwin
 
 [Action]
-Description = Guarding the patched libplasma/plasma-desktop pair
+Description = Guarding the patched Plasma/KWin package set
 When = PreTransaction
 Exec = /usr/local/lib/kde-post-repair/plasma-package-guard
 AbortOnFail
