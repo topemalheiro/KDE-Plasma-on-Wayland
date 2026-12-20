@@ -1,0 +1,4 @@
+[submodule "vscode"]
+	path = vscode
+	url = https://github.com/topemalheiro/vscode-custom.git
+	branch = main
