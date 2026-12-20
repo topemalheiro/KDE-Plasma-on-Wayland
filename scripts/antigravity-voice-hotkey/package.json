@@ -1,0 +1,28 @@
+{
+  "name": "antigravity-voice-hotkey",
+  "displayName": "Antigravity Voice Hotkey",
+  "description": "Global VS Code shortcut to toggle Antigravity voice memo recording in the active window.",
+  "version": "0.1.0",
+  "publisher": "local",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "activationEvents": [
+    "onCommand:antigravityVoice.toggleRecord"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "antigravityVoice.toggleRecord",
+        "title": "Toggle Voice Memo Recording",
+        "category": "Antigravity"
+      }
+    ],
+    "configurationDefaults": {
+      "terminal.integrated.commandsToSkipShell": [
+        "antigravityVoice.toggleRecord"
+      ]
+    }
+  }
+}

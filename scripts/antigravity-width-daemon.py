@@ -9,8 +9,10 @@ file on disk, so this injects a tiny `<style id="antigravity-full-width">` tag
 into each open Antigravity iframe over VS Code's local CDP debugging port.
 
 Usage:
-    antigravity-width-daemon.py          # Poll continuously (for systemd)
-    antigravity-width-daemon.py --once   # Inject into current iframes and exit
+    antigravity-width-daemon.py                  # Poll continuously (for systemd)
+    antigravity-width-daemon.py --once           # Inject into current iframes and exit
+    antigravity-width-daemon.py --toggle-record  # Toggle voice memo in the active Antigravity panel
+    antigravity-width-daemon.py --find-record    # Dry-run: print which panel --toggle-record would click
 """
 
 import argparse
@@ -24,6 +26,7 @@ import socket
 import struct
 import sys
 import time
+import urllib.parse
 import urllib.request
 
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -62,6 +65,26 @@ INJECT_JS = f"""(() => {{
 }})()"""
 
 ANTIGRAVITY_IFRAME_RE = re.compile(r"^http://127\.0\.0\.1:\d+/.*extensionView=true")
+RECORD_BTN_SELECTOR = 'button[data-tooltip-id="input-send-button-record-tooltip"]'
+
+TOGGLE_RECORD_JS = f"""(() => {{
+  const btn = document.querySelector({json.dumps(RECORD_BTN_SELECTOR)});
+  if (!btn) return 'no-button';
+  if (btn.disabled) return 'disabled';
+  btn.click();
+  return 'clicked:' + (btn.getAttribute('aria-label') || '');
+}})()"""
+
+INSPECT_RECORD_JS = f"""(() => {{
+  const btn = document.querySelector({json.dumps(RECORD_BTN_SELECTOR)});
+  return {{
+    hasFocus: document.hasFocus(),
+    visibility: document.visibilityState,
+    hasButton: !!btn,
+    disabled: btn ? !!btn.disabled : null,
+    ariaLabel: btn ? btn.getAttribute('aria-label') : null,
+  }};
+}})()"""
 
 
 def _strip_jsonc(text: str) -> str:
@@ -229,10 +252,147 @@ def inject_once(verbose: bool = False) -> int:
     return changed
 
 
+def _ws_eval(ws_url: str, expression: str, timeout: float = 2.0):
+    ws = _MinimalWS(ws_url, timeout=timeout)
+    try:
+        return ws.evaluate(expression)
+    finally:
+        ws.close()
+
+
+def _find_owner_page(target: dict, by_id: dict) -> dict | None:
+    cur = target
+    seen = set()
+    while cur:
+        cid = cur.get("id")
+        if cid in seen:
+            break
+        seen.add(cid)
+        if cur.get("type") == "page":
+            return cur
+        pid = cur.get("parentId")
+        cur = by_id.get(pid) if pid else None
+    return None
+
+
+def _select_record_target(
+    window_title: str | None = None,
+    workspace_uri: str | None = None,
+) -> tuple[dict, dict | None, dict] | None:
+    port = get_cdp_port()
+    with urllib.request.urlopen(f"http://127.0.0.1:{port}/json", timeout=2) as resp:
+        targets = json.loads(resp.read().decode("utf-8"))
+
+    by_id = {t.get("id"): t for t in targets if t.get("id")}
+    candidates = []
+    page_focus_cache: dict[str, bool] = {}
+
+    for target in targets:
+        if target.get("type") != "iframe":
+            continue
+        url = target.get("url", "")
+        ws_url = target.get("webSocketDebuggerUrl")
+        if not ws_url or not ANTIGRAVITY_IFRAME_RE.match(url):
+            continue
+        owner = _find_owner_page(target, by_id)
+        try:
+            info = _ws_eval(ws_url, INSPECT_RECORD_JS, timeout=2.0) or {}
+        except Exception:
+            continue
+        if not info.get("hasButton"):
+            continue
+        page_focused = False
+        if owner and owner.get("webSocketDebuggerUrl"):
+            oid = owner.get("id", "")
+            if oid not in page_focus_cache:
+                try:
+                    page_focus_cache[oid] = bool(
+                        _ws_eval(owner["webSocketDebuggerUrl"], "document.hasFocus()", timeout=1.5)
+                    )
+                except Exception:
+                    page_focus_cache[oid] = False
+            page_focused = page_focus_cache[oid]
+        candidates.append((target, owner, info, page_focused))
+
+    if not candidates:
+        return None
+
+    def _rank_sort(items):
+        items.sort(key=lambda c: (
+            0 if c[2].get("hasFocus") else 1,
+            0 if c[3] else 1,
+            0 if c[2].get("visibility") == "visible" else 1,
+        ))
+        return items[0] if items else None
+
+    if window_title or workspace_uri:
+        chosen = None
+        if window_title:
+            wt = window_title.strip()
+            matches = [c for c in candidates if c[1] is not None and wt in (c[1].get("title") or "")]
+            chosen = _rank_sort(matches)
+        if not chosen and workspace_uri:
+            raw_uri = workspace_uri.strip()
+            enc_uri = urllib.parse.quote(raw_uri, safe="")
+            matches = [
+                c for c in candidates
+                if raw_uri in (c[0].get("url") or "") or enc_uri in (c[0].get("url") or "")
+            ]
+            chosen = _rank_sort(matches)
+        if not chosen:
+            return None
+    else:
+        chosen = _rank_sort(list(candidates))
+        if not chosen:
+            return None
+
+    target, owner, info, _ = chosen
+    return target, owner, info
+
+
+def toggle_record(
+    window_title: str | None = None,
+    workspace_uri: str | None = None,
+    dry_run: bool = False,
+) -> int:
+    try:
+        selected = _select_record_target(window_title=window_title, workspace_uri=workspace_uri)
+    except Exception as exc:
+        print(f"[antigravity-voice] CDP error: {exc}", file=sys.stderr, flush=True)
+        return 1
+    if not selected:
+        print("[antigravity-voice] no Antigravity iframe with record button found", file=sys.stderr, flush=True)
+        return 1
+    target, owner, info = selected
+    owner_title = owner.get("title") if owner else None
+    if dry_run:
+        print(json.dumps({
+            "iframeId": target.get("id"),
+            "ownerTitle": owner_title,
+            "url": target.get("url"),
+            "button": info,
+        }), flush=True)
+        return 0
+    result = _ws_eval(target["webSocketDebuggerUrl"], TOGGLE_RECORD_JS, timeout=2.0)
+    print(f"[antigravity-voice] {result} ({owner_title or target.get('id', '')[:8]})", flush=True)
+    return 0 if isinstance(result, str) and result.startswith("clicked:") else 1
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Widen Antigravity VS Code extension chat panels")
     parser.add_argument("--once", action="store_true", help="Inject into currently open panels and exit")
+    parser.add_argument("--toggle-record", action="store_true", help="Toggle voice memo recording in active Antigravity panel")
+    parser.add_argument("--find-record", action="store_true", help="Dry-run target selection for --toggle-record")
+    parser.add_argument("--window-title", default=None, help="Owning VS Code window title hint for target selection")
+    parser.add_argument("--workspace-uri", default=None, help="Workspace URI hint for target selection")
     args = parser.parse_args()
+
+    if args.toggle_record or args.find_record:
+        sys.exit(toggle_record(
+            window_title=args.window_title,
+            workspace_uri=args.workspace_uri,
+            dry_run=args.find_record,
+        ))
 
     if args.once:
         inject_once(verbose=True)
