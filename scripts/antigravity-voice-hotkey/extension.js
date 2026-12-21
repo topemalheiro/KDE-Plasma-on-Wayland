@@ -8,7 +8,7 @@ const vscode = require('vscode');
 const DAEMON_SCRIPT = path.join(
   os.homedir(),
   'Projects',
-  'KDE-Plasma-on-Wayland-and-X11',
+  'KDE-Plasma-on-Wayland',
   'scripts',
   'antigravity-width-daemon.py'
 );

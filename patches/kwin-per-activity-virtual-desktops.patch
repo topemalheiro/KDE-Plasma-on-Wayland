@@ -196,7 +196,15 @@
      VirtualDesktopGrid m_grid;
 --- a/src/virtualdesktops.cpp	2026-12-01 07:43:07.000000000 +0000
 +++ b/src/virtualdesktops.cpp	2026-12-20 10:57:46.416309050 +0000
-@@ -97,6 +97,29 @@
+@@ -14,6 +14,7 @@
+ #include "core/output.h"
+ #include "input.h"
+ #include "wayland/plasmavirtualdesktop.h"
++#include "window.h"
+ #include "workspace.h"
+ // KDE
+ #include <KConfigGroup>
+@@ -97,6 +98,29 @@
          m_virtualDesktopManagement->scheduleDone();
      });
  
@@ -318,7 +326,7 @@
              if (currentvalue != defaultvalue) {
                  group.deleteEntry(QStringLiteral("Name_%1").arg(position));
              }
-@@ -751,12 +790,297 @@
+@@ -751,12 +790,320 @@
          group.writeEntry(QStringLiteral("Id_%1").arg(position), desktop->id());
      }
  
@@ -482,6 +490,29 @@
 +
 +    updateLayout();
 +    Q_EMIT activityDesktopsSwapped(oldDesktops, m_desktops);
++
++    // Heal any window on this activity whose desktops all belong to another activity
++    // (e.g. restored from session or moved across activities before switching here).
++    const auto windows = workspace()->windows();
++    for (Window *w : windows) {
++        if (!w || w->isDesktop() || w->isOnAllDesktops() || w->isOnAllActivities()) {
++            continue;
++        }
++        if (!w->isOnActivity(activityId)) {
++            continue;
++        }
++        const auto wDesktops = w->desktops();
++        const bool hasValidDesktop = std::any_of(wDesktops.cbegin(), wDesktops.cend(), [this](VirtualDesktop *vd) {
++            return m_desktops.contains(vd);
++        });
++        if (!hasValidDesktop) {
++            VirtualDesktop *fallback = m_currentDesktops.value(w->output(), nullptr);
++            if (!fallback || !m_desktops.contains(fallback)) {
++                fallback = m_desktops.first();
++            }
++            w->setDesktops({fallback});
++        }
++    }
 +
 +    for (LogicalOutput *output : outputs) {
 +        VirtualDesktop *oldDesktop = oldCurrentDesktops.value(output, nullptr);
@@ -882,7 +913,7 @@
  #include "effect/globals.h"
  #include "utils/common.h"
  
-@@ -798,7 +799,22 @@
+@@ -798,7 +799,27 @@
  
  bool Window::isOnDesktop(VirtualDesktop *desktop) const
  {
@@ -891,14 +922,19 @@
 +        return true;
 +    }
 +#if KWIN_BUILD_ACTIVITIES
-+    if (isOnAllActivities() && !isDesktop() && desktop) {
++    if (!isDesktop() && desktop) {
 +        const auto currentActivityDesktops = VirtualDesktopManager::self()->desktops();
 +        const auto windowDesktops = desktops();
 +        const bool hasAnyInCurrentActivity = std::any_of(windowDesktops.cbegin(), windowDesktops.cend(), [&currentActivityDesktops](VirtualDesktop *vd) {
 +            return currentActivityDesktops.contains(vd);
 +        });
 +        if (!hasAnyInCurrentActivity) {
-+            return true;
++            if (isOnAllActivities()) {
++                return true;
++            }
++            if (isOnCurrentActivity()) {
++                return desktop == VirtualDesktopManager::self()->currentDesktop(output());
++            }
 +        }
 +    }
 +#endif
