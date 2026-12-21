@@ -4,7 +4,7 @@ After=graphical-session.target plasma-kactivitymanagerd.service
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/python3 %h/Projects/KDE-Plasma-on-Wayland-and-X11/scripts/activity-slots-daemon.py
+ExecStart=/usr/bin/python3 %h/Projects/KDE-Plasma-on-Wayland/scripts/activity-slots-daemon.py
 Environment=PYTHONUNBUFFERED=1
 Restart=on-failure
 RestartSec=5

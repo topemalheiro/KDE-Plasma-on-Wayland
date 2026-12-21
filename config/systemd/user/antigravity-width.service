@@ -4,7 +4,7 @@ After=graphical-session.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/python3 %h/Projects/KDE-Plasma-on-Wayland-and-X11/scripts/antigravity-width-daemon.py
+ExecStart=/usr/bin/python3 %h/Projects/KDE-Plasma-on-Wayland/scripts/antigravity-width-daemon.py
 Environment=PYTHONUNBUFFERED=1
 Restart=on-failure
 RestartSec=5

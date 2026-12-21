@@ -1,6 +1,6 @@
 [Unit]
 Description=Keep rEFInd present and first in the UEFI boot order
-Documentation=file:///home/tope/Projects/KDE-Plasma-on-Wayland-and-X11/scripts/refind-guard/README.md
+Documentation=file:///home/tope/Projects/KDE-Plasma-on-Wayland/scripts/refind-guard/README.md
 ConditionPathExists=/sys/firmware/efi
 # Wants, not Requires: if /efi is broken the guard must still run and fail
 # visibly (a Requires= dependency would leave it silently "inactive"). The
