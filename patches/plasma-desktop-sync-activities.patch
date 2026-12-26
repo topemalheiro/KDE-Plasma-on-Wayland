@@ -1,7 +1,19 @@
 diff -ruN pd-full-test/plasma-desktop-6.8.4/containments/desktop/plugins/folder/foldermodel.cpp pd-full-fixed/containments/desktop/plugins/folder/foldermodel.cpp
 --- a/containments/desktop/plugins/folder/foldermodel.cpp	2026-12-20 17:58:05.879636962 +0000
-+++ b/containments/desktop/plugins/folder/foldermodel.cpp	2026-12-20 17:58:05.963697681 +0000
-@@ -1866,12 +1866,16 @@
++++ b/containments/desktop/plugins/folder/foldermodel.cpp	2026-12-26 14:26:00.000000000 +0000
+@@ -1821,5 +1821,10 @@
+ bool FolderModel::desktopFileExists(const QString &fileName) const
+ {
+     const auto resolvedFileName = fileName.startsWith(QStringLiteral("file://")) ? fileName.mid(7) : DesktopSchemeHelper::getFileUrl(fileName);
+-    return QFileInfo::exists(resolvedFileName);
++    if (QFileInfo::exists(resolvedFileName)) {
++        return true;
++    }
++    // QUrl::toString() percent-encodes characters like '<' and '?' in desktop:/ URLs.
++    const auto decodedFileName = QUrl::fromPercentEncoding(resolvedFileName.toUtf8());
++    return decodedFileName != resolvedFileName && QFileInfo::exists(decodedFileName);
+ }
+@@ -1866,12 +1872,16 @@
          const int screen = m_screenMapper->screenForItem(url, m_currentActivity);
          // don't do anything if the folderview is not associated with a screen
          if (m_screenUsed && screen == -1) {

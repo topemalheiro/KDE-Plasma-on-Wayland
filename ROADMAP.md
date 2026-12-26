@@ -1,0 +1,1 @@
+- Get betterbird working with multiple emails
